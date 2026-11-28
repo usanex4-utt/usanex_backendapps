@@ -493,7 +493,7 @@ async def send_message(
     receiver = find_user(db, receiver_id)
 
     if receiver is None or not receiver.is_active:
-    raise HTTPException(status_code=404, detail="Receiver not found.")
+raise HTTPException(status_code=404, detail="Receiver not found.")
 
     require_connected(db, current_user.id, receiver.id)
         reply_message = None
