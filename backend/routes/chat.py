@@ -485,15 +485,40 @@ async def send_message(
     content: str = Form(default=""),
     client_message_id: str = Form(default=""),
     file: UploadFile | None = File(default=None),
+    reply_to_message_id: int | None = Form(default=None),
     db: Session = Depends(get_db),
+    
 ):
     current_user = await get_current_user(request, db)
     receiver = find_user(db, receiver_id)
 
     if receiver is None or not receiver.is_active:
-        raise HTTPException(status_code=404, detail="Receiver not found.")
+    raise HTTPException(status_code=404, detail="Receiver not found.")
 
     require_connected(db, current_user.id, receiver.id)
+        reply_message = None
+
+    if reply_to_message_id is not None:
+        reply_message = db.query(ChatMessage).filter(
+            ChatMessage.id == reply_to_message_id,
+            ChatMessage.is_deleted == 0,
+            or_(
+                and_(
+                    ChatMessage.sender_id == current_user.id,
+                    ChatMessage.receiver_id == receiver.id,
+                ),
+                and_(
+                    ChatMessage.sender_id == receiver.id,
+                    ChatMessage.receiver_id == current_user.id,
+                ),
+            ),
+        ).first()
+
+        if reply_message is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid reply message."
+            )
 
     clean_content = (content or "").strip()
     if len(clean_content) > 10000:
