@@ -478,6 +478,7 @@ async def get_chat(
 # SEND MESSAGE / MEDIA (idempotent + cache write-through)
 # =========================================================
 
+
 @router.post("/send")
 async def send_message(
     request: Request,
@@ -487,17 +488,19 @@ async def send_message(
     file: UploadFile | None = File(default=None),
     reply_to_message_id: int | None = Form(default=None),
     db: Session = Depends(get_db),
-    
 ):
     current_user = await get_current_user(request, db)
     receiver = find_user(db, receiver_id)
 
     if receiver is None or not receiver.is_active:
-raise HTTPException(status_code=404, detail="Receiver not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Receiver not found."
+        )
 
     require_connected(db, current_user.id, receiver.id)
-        reply_message = None
 
+    # Validate reply belongs to this private chat
     if reply_to_message_id is not None:
         reply_message = db.query(ChatMessage).filter(
             ChatMessage.id == reply_to_message_id,
@@ -521,15 +524,22 @@ raise HTTPException(status_code=404, detail="Receiver not found.")
             )
 
     clean_content = (content or "").strip()
+
     if len(clean_content) > 10000:
-        raise HTTPException(status_code=400, detail="Message is too long (maximum 10,000 characters).")
+        raise HTTPException(
+            status_code=400,
+            detail="Message is too long (maximum 10,000 characters)."
+        )
 
     # Idempotency guard
     idem_key = None
+
     if client_message_id:
         idem_key = f"chat:{current_user.id}:{client_message_id}"
+
         if not await idempotency.acquire(idem_key):
             cached = await idempotency.get_result(idem_key)
+
             if cached:
                 cached_message = cached.get("message", {})
                 cached_id = cached_message.get("id")
@@ -554,13 +564,22 @@ raise HTTPException(status_code=404, detail="Receiver not found.")
 
     media_url = None
     media_type = None
+
     if file is not None:
         if not file.filename:
             if idem_key:
                 await idempotency.release(idem_key)
-            raise HTTPException(status_code=400, detail="File name is missing.")
+
+            raise HTTPException(
+                status_code=400,
+                detail="File name is missing."
+            )
+
         try:
-            media_url, media_type = await save_chat_upload(file, current_user.id)
+            media_url, media_type = await save_chat_upload(
+                file,
+                current_user.id
+            )
         except HTTPException:
             if idem_key:
                 await idempotency.release(idem_key)
@@ -569,7 +588,11 @@ raise HTTPException(status_code=404, detail="Receiver not found.")
     if not clean_content and not media_url:
         if idem_key:
             await idempotency.release(idem_key)
-        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+        raise HTTPException(
+            status_code=400,
+            detail="Message cannot be empty."
+        )
 
     message = ChatMessage(
         sender_id=current_user.id,
@@ -577,6 +600,7 @@ raise HTTPException(status_code=404, detail="Receiver not found.")
         content=clean_content or None,
         media_url=media_url,
         media_type=media_type,
+        reply_to_message_id=reply_to_message_id,
         is_read=0,
         is_deleted=0,
         created_at=utc_now(),
@@ -586,10 +610,13 @@ raise HTTPException(status_code=404, detail="Receiver not found.")
         db.add(message)
         db.commit()
         db.refresh(message)
+
     except Exception:
         db.rollback()
+
         if idem_key:
             await idempotency.release(idem_key)
+
         if media_url:
             try:
                 delete_chat_media(media_url)
@@ -598,22 +625,36 @@ raise HTTPException(status_code=404, detail="Receiver not found.")
                     "Failed to delete orphaned chat media: %s",
                     media_url
                 )
-                pass
-        raise HTTPException(status_code=500, detail="Message could not be saved.")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Message could not be saved."
+        )
 
     # Write-through cache
     await message_cache.push_chat_message(message)
     await message_cache.incr_unread(receiver.id, room_id=0)
 
     serialized = serialize_message(message)
-    response_body = {"success": True, "message": serialized}
+    response_body = {
+        "success": True,
+        "message": serialized
+    }
+
     if idem_key:
         await idempotency.store_result(idem_key, response_body)
 
-    # Realtime broadcast (cross-worker via Redis)
-    await chat_manager.send_to_user(receiver.id, {"type": "message", "message": serialized})
+    # Realtime broadcast
+    await chat_manager.send_to_user(
+        receiver.id,
+        {
+            "type": "message",
+            "message": serialized
+        }
+    )
 
     return response_body
+    
 
 
 # =========================================================
