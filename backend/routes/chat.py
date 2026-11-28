@@ -216,6 +216,7 @@ def serialize_message(message):
         "message": message.content,
         "media_url": safe_chat_media_url(message.media_url),
         "media_type": message.media_type,
+        "reply_to_message_id": message.reply_to_message_id,
         "read": bool(message.is_read),
         "is_read": bool(message.is_read),
         "is_deleted": bool(message.is_deleted),
