@@ -10,6 +10,11 @@ def run_migrations():
     Add missing columns and safely enforce Reel Like uniqueness.
     Never delete existing data automatically.
     """
+    from sqlalchemy import text as _text
+
+    # Enable pgvector (idempotent)
+    with engine.begin() as connection:
+        connection.execute(_text("CREATE EXTENSION IF NOT EXISTS vector"))
 
     inspector = inspect(engine)
 

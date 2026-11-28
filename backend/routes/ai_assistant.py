@@ -1,47 +1,78 @@
-# =========================================================
-# USANEX — NEXA AI ASSISTANT ROUTES
-# =========================================================
+# backend/routes/ai_assistant.py
+"""
+NEXA AI assistant — now RAG-backed via pgvector + Gemini.
+All knowledge lives in the `knowledge_chunks` table.
+"""
 
-from fastapi import APIRouter, Depends, HTTPException
+import logging
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
-from ..database.models import User
-from ..services.nexa_engine import (
-    generate_reply,
-    inspect_trained_checkpoint,
-)
+from backend.config import settings
+from backend.database.database import get_db
+from backend.database.models import User
+from backend.services.rag import RAGAgent
+from backend.services.rag import vector_store
 from .auth import get_current_user_from_request
 
+logger = logging.getLogger(__name__)
 
-router = APIRouter(
-    prefix="/api/ai-assistant",
-    tags=["AI Assistant"],
-)
+router = APIRouter(prefix="/api/ai-assistant", tags=["AI Assistant"])
 
+_agent = RAGAgent()
+
+
+# =========================================================
+# Schemas
+# =========================================================
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=5000)
+    conversation_history: list[dict] | None = None
 
+
+# =========================================================
+# Admin guard (upload / delete)
+# =========================================================
+
+def require_admin_user(
+    user: User | None = Depends(get_current_user_from_request),
+) -> User:
+    if user is None:
+        raise HTTPException(status_code=401, detail="Login required")
+    if not getattr(user, "is_admin", False):
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return user
+
+
+# =========================================================
+# Status
+# =========================================================
 
 @router.get("/status")
-def ai_assistant_status():
-    checkpoint = inspect_trained_checkpoint()
-
+def ai_assistant_status(db: Session = Depends(get_db)):
     return {
         "app": "Usanex",
         "assistant": "NEXA",
         "status": "online",
-        "engine": "nexa-brain-v0.16",
-        "knowledge": "local-json",
-        "math_engine": "enabled",
-        "conversation_memory": "temporary",
-        "trained_model": checkpoint,
+        "engine": "rag-gemini-pgvector",
+        "llm_model": settings.llm_model,
+        "embedding_model": settings.embedding_model,
+        "knowledge_chunks": vector_store.count(db),
     }
 
 
+# =========================================================
+# Chat (RAG)
+# =========================================================
+
 @router.post("/chat")
-def nexa_chat(
+async def nexa_chat(
     request: ChatRequest,
+    db: Session = Depends(get_db),
     user: User | None = Depends(get_current_user_from_request),
 ):
     if user is None:
@@ -51,7 +82,6 @@ def nexa_chat(
         )
 
     message = request.message.strip()
-
     if not message:
         raise HTTPException(
             status_code=400,
@@ -59,29 +89,109 @@ def nexa_chat(
         )
 
     try:
-        reply = generate_reply(
-            message=message,
-            user_name=user.name or "User",
-            conversation_id=str(user.id),
+        result = await _agent.ask(
+            db=db,
+            query=message,
+            history=request.conversation_history,
         )
 
         return {
             "success": True,
             "assistant": "NEXA",
-            "reply": reply,
-            "engine": "nexa-brain-v0.16",
-            "capabilities": {
-                "math": True,
-                "local_knowledge": True,
-                "temporary_conversation_memory": True,
-                "trained_model_generation": False,
-            },
+            "reply": result["answer"],
+            "sources": result["sources"],
+            "engine": "rag-gemini-pgvector",
         }
 
     except Exception as exc:
-        print(f"[NEXA] Chat error: {exc}")
-
+        logger.exception("[NEXA] Chat error")
         raise HTTPException(
             status_code=500,
-            detail="NEXA could not process your message.",
+            detail=f"NEXA could not process your message: {exc}",
         )
+
+
+# =========================================================
+# Documents — upload (admin only)
+# =========================================================
+
+@router.post("/documents/upload")
+async def upload_knowledge_document(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin_user),
+):
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Filename is required")
+
+    name = file.filename.lower()
+    if not name.endswith((".pdf", ".txt")):
+        raise HTTPException(
+            status_code=400,
+            detail="Only .pdf and .txt files are supported",
+        )
+
+    data = await file.read()
+
+    if not data:
+        raise HTTPException(status_code=400, detail="File is empty")
+
+    if len(data) > settings.max_upload_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"File is too large. Max "
+                f"{settings.max_upload_bytes // (1024 * 1024)} MB."
+            ),
+        )
+
+    try:
+        result = await _agent.ingest_document(
+            db=db, data=data, filename=file.filename
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        logger.exception("[NEXA] Ingestion failed")
+        raise HTTPException(status_code=500, detail="Ingestion failed")
+
+    return {
+        "success": True,
+        "message": "Document indexed successfully",
+        "filename": result["filename"],
+        "chunks_count": result["chunks_count"],
+    }
+
+
+# =========================================================
+# Documents — list
+# =========================================================
+
+@router.get("/documents")
+def list_knowledge_documents(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin_user),
+):
+    return {
+        "success": True,
+        "documents": vector_store.list_sources(db),
+    }
+
+
+# =========================================================
+# Documents — delete one source (admin only)
+# =========================================================
+
+@router.delete("/documents/{source_name}")
+def delete_knowledge_document(
+    source_name: str,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin_user),
+):
+    deleted = run_in_threadpool  # placeholder to keep imports tidy
+    count = vector_store.delete_source(db, source_name)
+    return {
+        "success": True,
+        "deleted_chunks": count,
+        "source": source_name,
+    }
