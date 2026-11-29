@@ -61,9 +61,7 @@ pipeline {
             echo '✅ Success! Backend successfully deployed to Render.'
             withCredentials([usernamePassword(credentialsId: 'jira-api-token', usernameVariable: 'JIRA_USER', passwordVariable: 'JIRA_TOKEN')]) {
                 bat '''
-                    curl --fail -s -u "%JIRA_USER%:%JIRA_TOKEN%" -X POST -H "Content-Type: application/json" ^
-                    -d "{\\"body\\": {\\"type\\": \\"doc\\", \\"version\\": 1, \\"content\\": [{\\"type\\": \\"paragraph\\", \\"content\\": [{\\"type\\": \\"text\\", \\"text\\": \\"Jenkins Build #%BUILD_NUMBER% PASSED and deployed to Render.\\"}]}]}}" ^
-                    "%JIRA_BASE_URL%/rest/api/3/issue/%JIRA_ISSUE_KEY%/comment"
+                    python -c "import json, os, urllib.request, base64; url = os.environ['JIRA_BASE_URL'].rstrip('/') + '/rest/api/3/issue/' + os.environ['JIRA_ISSUE_KEY'] + '/comment'; msg = 'Jenkins Build #' + os.environ['BUILD_NUMBER'] + ' PASSED and deployed to Render.'; payload = json.dumps({'body': {'type': 'doc', 'version': 1, 'content': [{'type': 'paragraph', 'content': [{'type': 'text', 'text': msg}]}]}}).encode('utf-8'); auth = base64.b64encode((os.environ['JIRA_USER'] + ':' + os.environ['JIRA_TOKEN']).encode('utf-8')).decode('ascii'); req = urllib.request.Request(url, data=payload, headers={'Authorization': 'Basic ' + auth, 'Content-Type': 'application/json'}, method='POST'); resp = urllib.request.urlopen(req, timeout=30); print('Jira status:', resp.status)"
                 '''
             }
         }
@@ -71,9 +69,7 @@ pipeline {
             echo '❌ Pipeline Failed. Check the logs above.'
             withCredentials([usernamePassword(credentialsId: 'jira-api-token', usernameVariable: 'JIRA_USER', passwordVariable: 'JIRA_TOKEN')]) {
                 bat '''
-                    curl --fail -s -u "%JIRA_USER%:%JIRA_TOKEN%" -X POST -H "Content-Type: application/json" ^
-                    -d "{\\"body\\": {\\"type\\": \\"doc\\", \\"version\\": 1, \\"content\\": [{\\"type\\": \\"paragraph\\", \\"content\\": [{\\"type\\": \\"text\\", \\"text\\": \\"Jenkins Build #%BUILD_NUMBER% FAILED. Logs: %BUILD_URL%console\\"}]}]}}" ^
-                    "%JIRA_BASE_URL%/rest/api/3/issue/%JIRA_ISSUE_KEY%/comment"
+                    python -c "import json, os, urllib.request, base64; url = os.environ['JIRA_BASE_URL'].rstrip('/') + '/rest/api/3/issue/' + os.environ['JIRA_ISSUE_KEY'] + '/comment'; msg = 'Jenkins Build #' + os.environ['BUILD_NUMBER'] + ' FAILED. Logs: ' + os.environ['BUILD_URL'] + 'console'; payload = json.dumps({'body': {'type': 'doc', 'version': 1, 'content': [{'type': 'paragraph', 'content': [{'type': 'text', 'text': msg}]}]}}).encode('utf-8'); auth = base64.b64encode((os.environ['JIRA_USER'] + ':' + os.environ['JIRA_TOKEN']).encode('utf-8')).decode('ascii'); req = urllib.request.Request(url, data=payload, headers={'Authorization': 'Basic ' + auth, 'Content-Type': 'application/json'}, method='POST'); resp = urllib.request.urlopen(req, timeout=30); print('Jira status:', resp.status)"
                 '''
             }
         }
