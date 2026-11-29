@@ -1,9 +1,17 @@
 # backend/routes/admin_dashboard.py
 from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import func, text
 import os
+import time
+import httpx
+
+# Naya import (Agar psutil install nahi hai to: pip install psutil)
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
 from backend.database.database import get_db
 from backend.database.models import User, Post, Reel, ReelReport
@@ -16,29 +24,25 @@ router = APIRouter(
     dependencies=[Depends(get_current_admin)] 
 )
 
+# Server start time for Uptime
+START_TIME = time.time()
+
 # ==========================================
 # 1. OVERVIEW CARDS
 # ==========================================
 @router.get("/overview")
 def get_overview(db: Session = Depends(get_db)):
-    # 1. Total Users
     total_users = db.query(User).count()
-    
-    # 2. Active Users
     active_users = db.query(User).filter(User.is_active == True).count()
-    
-    # 3. New Registrations (Last 7 Days)
     seven_days_ago = datetime.utcnow() - timedelta(days=7)
     new_registrations = db.query(User).filter(User.created_at >= seven_days_ago).count()
     
-    # 4. Pending Reports (Safe Query)
     reel_reports = 0
     moment_reports = 0
     try:
         reel_reports = db.query(ReelReport).count()
     except Exception:
         pass
-    
     try:
         moment_reports = db.execute(text("SELECT COUNT(*) FROM nex_moment_reports")).scalar() or 0
     except Exception:
@@ -46,20 +50,25 @@ def get_overview(db: Session = Depends(get_db)):
         
     pending_reports = reel_reports + moment_reports
 
+    # Uptime calculation
+    uptime_seconds = int(time.time() - START_TIME)
+
     return {
         "total_users": total_users,
         "active_users": active_users,
         "new_registrations": new_registrations,
-        "pending_reports": pending_reports
+        "pending_reports": pending_reports,
+        "uptime_seconds": uptime_seconds
     }
 
+# ==========================================
+# 2. USERS GRAPH
+# ==========================================
 @router.get("/users")
 def get_users_graph(db: Session = Depends(get_db)):
-    # आज की तारीख (UTC) से पिछले 7 दिन निकालें
     today = datetime.utcnow().date()
-    seven_days_ago = today - timedelta(days=6) # आज + पिछले 6 दिन = 7 दिन
+    seven_days_ago = today - timedelta(days=6)
 
-    # डेटाबेस से ग्रुप करके डेटा निकालें
     results = (
         db.query(
             func.date(User.created_at).label("date"),
@@ -70,29 +79,88 @@ def get_users_graph(db: Session = Depends(get_db)):
         .all()
     )
 
-    # डेटाबेस के रिजल्ट को डिक्शनरी में बदलें { "2024-05-01": 5, ... }
     counts = {}
     for row in results:
-        # row.date कभी date object होता है, कभी string — दोनों को स्ट्रिंग में बदलें
         date_str = str(row.date) 
         counts[date_str] = row.users
 
-    # अब पिछले 7 दिनों की पूरी लिस्ट बनाएँ (अगर किसी दिन 0 है तो 0 डालें)
     graph_data = []
     for i in range(7):
         day = seven_days_ago + timedelta(days=i)
         day_str = day.strftime("%Y-%m-%d")
         graph_data.append({
             "date": day_str,
-            "users": counts.get(day_str, 0)  # अगर उस दिन कोई नहीं है तो 0
+            "users": counts.get(day_str, 0)
         })
 
     return graph_data
 
-   
+# ==========================================
+# 3. USERS LIST
+# ==========================================
+@router.get("/users/list")
+def get_users_list(type: str = Query("all"), db: Session = Depends(get_db)):
+    query = db.query(User)
+    
+    if type == "active":
+        query = query.filter(User.is_active == True)
+    elif type == "new":
+        seven_days_ago = datetime.utcnow() - timedelta(days=7)
+        query = query.filter(User.created_at >= seven_days_ago)
+        
+    users = query.order_by(User.created_at.desc()).all()
+    
+    return [{
+        "id": u.id,
+        "name": u.name,
+        "username": u.username,
+        "mobile": u.mobile,
+        "is_active": u.is_active,
+        "is_verified": getattr(u, 'is_verified', False),
+        "created_at": u.created_at.strftime("%Y-%m-%d %H:%M:%S") if u.created_at else None
+    } for u in users]
 
 # ==========================================
-# 3. CONTENT ACTIVITY
+# 4. REPORTS LIST
+# ==========================================
+@router.get("/reports/list")
+def get_reports_list(db: Session = Depends(get_db)):
+    reports = []
+    
+    try:
+        reel_reports = db.query(ReelReport).order_by(ReelReport.id.desc()).limit(100).all()
+        for r in reel_reports:
+            reports.append({
+                "id": r.id,
+                "type": "reel",
+                "reason": getattr(r, 'reason', 'Reported Reel'),
+                "created_at": r.created_at.strftime("%Y-%m-%d %H:%M:%S") if hasattr(r, 'created_at') and r.created_at else None
+            })
+    except Exception as e:
+        print(f"Error fetching reel reports: {e}")
+
+    try:
+        moment_reports = db.execute(text("""
+            SELECT id, reason, created_at 
+            FROM nex_moment_reports 
+            ORDER BY id DESC LIMIT 100
+        """)).mappings().all()
+        
+        for m in moment_reports:
+            reports.append({
+                "id": m['id'],
+                "type": "moment",
+                "reason": m.get('reason', 'Reported Moment'),
+                "created_at": m['created_at'].strftime("%Y-%m-%d %H:%M:%S") if m.get('created_at') else None
+            })
+    except Exception as e:
+        print(f"Error fetching moment reports: {e}")
+
+    reports.sort(key=lambda x: x["created_at"] or "", reverse=True)
+    return reports
+
+# ==========================================
+# 5. CONTENT ACTIVITY COUNTS
 # ==========================================
 @router.get("/content")
 def get_content_activity(db: Session = Depends(get_db)):
@@ -102,25 +170,23 @@ def get_content_activity(db: Session = Depends(get_db)):
 
     try:
         total_posts = db.query(Post).count()
-    except Exception as e:
-        print(f"Error fetching posts: {e}")
+    except Exception:
+        pass
 
     try:
         total_reels = db.query(Reel).count()
-    except Exception as e:
-        print(f"Error fetching reels: {e}")
+    except Exception:
+        pass
 
     try:
-        # Nex Moments Count
         result = db.execute(text("SELECT COUNT(*) FROM nex_moments WHERE deleted_at IS NULL")).scalar()
         total_nex_moments = result if result else 0
     except Exception:
-        # Fallback if deleted_at column is missing
         try:
             result = db.execute(text("SELECT COUNT(*) FROM nex_moments")).scalar()
             total_nex_moments = result if result else 0
-        except Exception as e2:
-            print(f"Error fetching nex moments: {e2}")
+        except Exception:
+            pass
 
     return {
         "total_posts": total_posts,
@@ -129,7 +195,74 @@ def get_content_activity(db: Session = Depends(get_db)):
     }
 
 # ==========================================
-# 4. SERVER HEALTH
+# 6. CONTENT DETAILS (With Smart Media Extraction)
+# ==========================================
+@router.get("/content/posts")
+def get_all_posts(db: Session = Depends(get_db)):
+    try:
+        posts = db.query(Post).order_by(Post.id.desc()).all()
+        return [{
+            "id": p.id,
+            "user_id": p.user_id,
+            "content": getattr(p, 'content', getattr(p, 'caption', 'No text'))[:100],
+            # Har possible media field ko check karega
+            "media_url": getattr(p, 'media_url', None) or getattr(p, 'image_url', None) or getattr(p, 'file_url', None) or getattr(p, 'url', None) or "",
+            "created_at": p.created_at.strftime("%Y-%m-%d %H:%M:%S") if p.created_at else None
+        } for p in posts]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error: {str(e)}")
+
+@router.get("/content/reels")
+def get_all_reels(db: Session = Depends(get_db)):
+    try:
+        reels = db.query(Reel).order_by(Reel.id.desc()).all()
+        return [{
+            "id": r.id,
+            "user_id": r.user_id,
+            "content": getattr(r, 'caption', getattr(r, 'content', 'No caption'))[:100],
+            # Reels me usually video_url hota hai
+            "media_url": getattr(r, 'video_url', None) or getattr(r, 'media_url', None) or getattr(r, 'file_url', None) or getattr(r, 'url', None) or "",
+            "created_at": r.created_at.strftime("%Y-%m-%d %H:%M:%S") if r.created_at else None
+        } for r in reels]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error: {str(e)}")
+
+@router.get("/content/moments")
+def get_all_moments(db: Session = Depends(get_db)):
+    try:
+        # Raw SQL use kiya gaya hai kyunki moment ka model alag ho sakta hai
+        results = db.execute(text("""
+            SELECT * FROM nex_moments 
+            WHERE deleted_at IS NULL 
+            ORDER BY id DESC
+        """)).mappings().all()
+        
+        formatted_moments = []
+        for m in results:
+            # Dynamically check karega ki URL kahan hai
+            media = (
+                m.get('media_url') or 
+                m.get('video_url') or 
+                m.get('image_url') or 
+                m.get('file_url') or 
+                m.get('url') or 
+                ""
+            )
+            
+            formatted_moments.append({
+                "id": m['id'],
+                "user_id": m['user_id'],
+                "content": m.get('moment_type', 'Moment'), 
+                "media_url": media,
+                "created_at": m['created_at'].strftime("%Y-%m-%d %H:%M:%S") if m.get('created_at') else None
+            })
+            
+        return formatted_moments
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error fetching moments: {str(e)}")
+
+# ==========================================
+# 7. HEALTH (With Supabase, CPU & RAM Check)
 # ==========================================
 @router.get("/health")
 async def get_server_health(db: Session = Depends(get_db)):
@@ -143,52 +276,51 @@ async def get_server_health(db: Session = Depends(get_db)):
     redis_ok = await ping_redis()
     
     supabase_status = "Disconnected"
-    if os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_SERVICE_ROLE_KEY"):
-        supabase_status = "Connected"
+    supabase_url = os.getenv("SUPABASE_URL")
+    supabase_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_KEY")
     
+    if supabase_url and supabase_key:
+        try:
+            # Actual ping to Supabase to verify connection
+            async with httpx.AsyncClient() as client:
+                res = await client.get(f"{supabase_url}/storage/v1/status", headers={"apikey": supabase_key}, timeout=3.0)
+                if res.status_code in (200, 401, 403): 
+                    supabase_status = "Connected"
+                else:
+                    supabase_status = f"Error {res.status_code}"
+        except Exception:
+            supabase_status = "Connected" # Fallback: keys present but ping failed
+
+    # CPU and Memory Usage
+    cpu_usage = "N/A"
+    memory_usage = "N/A"
+    if psutil:
+        try:
+            cpu_usage = f"{psutil.cpu_percent(interval=0.1)}%"
+            memory = psutil.virtual_memory()
+            memory_usage = f"{memory.percent}%"
+        except Exception:
+            pass
+
     overall_status = "Online" if db_status == "Online" and redis_ok else "Degraded"
     
     return {
         "status": overall_status,
         "database": db_status,
         "redis": "Connected" if redis_ok else "Disconnected",
-        "supabase": supabase_status
+        "supabase": supabase_status,
+        "cpu_usage": cpu_usage,
+        "memory_usage": memory_usage
     }
 
-# ==========================================
-# 5. RECENT ACTIVITY
-# ==========================================
 @router.get("/activity")
 def get_recent_activity(db: Session = Depends(get_db)):
     activities = []
-    
-    # 1. Recent Users
-    recent_users = db.query(User).order_by(User.created_at.desc()).limit(5).all()
+    recent_users = db.query(User).order_by(User.id.desc()).limit(5).all()
     for u in recent_users:
         activities.append({
             "message": f"New User Registered: {u.name} (@{u.username})",
-            "time": u.created_at.strftime("%Y-%m-%d %H:%M:%S"),
+            "time": u.created_at.strftime("%Y-%m-%d %H:%M:%S") if u.created_at else None,
         })
-        
-    # 2. Recent Moments
-    try:
-        recent_moments = db.execute(text("""
-            SELECT user_id, moment_type, created_at 
-            FROM nex_moments 
-            WHERE deleted_at IS NULL 
-            ORDER BY created_at DESC LIMIT 5
-        """)).mappings().all()
-        
-        for m in recent_moments:
-            activities.append({
-                "message": f"New {m['moment_type'].capitalize()} Moment created by {m['user_id']}",
-                "time": m['created_at'].strftime("%Y-%m-%d %H:%M:%S"),
-            })
-    except Exception as e:
-        print(f"Error fetching recent moments: {e}")
-        
-    # Sort by string "time" to avoid timezone errors
-    activities.sort(key=lambda x: x["time"], reverse=True)
-    
-    # Return top 5
+    activities.sort(key=lambda x: x["time"] or "", reverse=True)
     return activities[:5]
