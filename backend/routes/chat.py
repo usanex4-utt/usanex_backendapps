@@ -3,6 +3,7 @@
 # File: backend/routes/chat.py
 # ========================================================
 
+import asyncio                                      # FIX: for WS presence heartbeat
 from datetime import datetime, timezone
 from pathlib import Path
 import uuid
@@ -184,6 +185,7 @@ def require_connected(db: Session, user_a_id: int, user_b_id: int):
 
     return connection
 
+
 def serialize_user(user):
     return {
         "id": user.id,
@@ -192,6 +194,7 @@ def serialize_user(user):
         "name": user.name,
         "profile_photo": user.profile_photo,
     }
+
 
 def safe_chat_media_url(media_path):
     if not media_path:
@@ -314,6 +317,7 @@ async def save_upload(file: UploadFile):
 
     return f"/static/uploads/chat/{filename}", expected_type
 
+
 async def save_chat_upload(file: UploadFile, sender_id: int):
     original_name = (file.filename or "").replace("\\", "/").split("/")[-1]
     extension = Path(original_name).suffix.lower()
@@ -345,6 +349,45 @@ async def save_chat_upload(file: UploadFile, sender_id: int):
         raise HTTPException(status_code=500, detail="Could not upload chat media.")
 
     return storage_path, expected_type
+
+
+# =========================================================
+# FCM PUSH HELPER (optional — no-op if not configured)
+# =========================================================
+
+async def _push_if_offline(db, receiver, sender, content, media_type):
+    """
+    FCM: send a push notification only if the receiver is offline.
+    Silently no-ops if fcm_service isn't installed yet.
+    """
+    try:
+        if await presence_service.is_online(receiver.id):
+            return
+
+        from ..services.fcm_service import send_push_to_user
+
+        if content:
+            body = content[:100]
+        elif media_type:
+            body = f"Sent a {media_type}"
+        else:
+            body = "New message"
+
+        await send_push_to_user(
+            db=db,
+            user_id=receiver.id,
+            title=f"New message from {sender.name}",
+            body=body,
+            data={
+                "type": "chat_message",
+                "sender_id": str(sender.id),
+                "sender_user_id": str(sender.user_id),
+            },
+        )
+    except ImportError:
+        pass  # FCM service not yet created
+    except Exception:
+        logging.exception("FCM push failed (chat)")
 
 
 # =========================================================
@@ -407,6 +450,10 @@ async def get_chat(
                 await message_cache.invalidate_chat(
                     current_user.id, chat_user.id
                 )
+
+            # FIX: clear the per-conversation unread counter
+            await message_cache.clear_unread(current_user.id, chat_user.id)
+
             cached_messages = list(reversed(cached[:limit]))
             for message in cached_messages:
                 media_path = message.get("media_url")
@@ -428,7 +475,6 @@ async def get_chat(
                 "messages": cached_messages,
                 "cached": True,
             }
-                            
 
     messages = (
         db.query(ChatMessage)
@@ -465,6 +511,9 @@ async def get_chat(
         message.is_read = 1
     if unread:
         db.commit()
+
+    # FIX: clear the per-conversation unread counter
+    await message_cache.clear_unread(current_user.id, chat_user.id)
 
     return {
         "success": True,
@@ -634,7 +683,9 @@ async def send_message(
 
     # Write-through cache
     await message_cache.push_chat_message(message)
-    await message_cache.incr_unread(receiver.id, room_id=0)
+
+    # FIX: key unread counter by sender (per-conversation) not room_id=0
+    await message_cache.incr_unread(receiver.id, room_id=current_user.id)
 
     serialized = serialize_message(message)
     response_body = {
@@ -654,13 +705,38 @@ async def send_message(
         }
     )
 
+    # FIX: push notification when receiver is offline
+    await _push_if_offline(
+        db=db,
+        receiver=receiver,
+        sender=current_user,
+        content=clean_content,
+        media_type=media_type,
+    )
+
     return response_body
-    
 
 
 # =========================================================
 # CHAT PRESENCE / TYPING WEBSOCKET (Redis-backed)
 # =========================================================
+
+async def _presence_heartbeat(user_id: int):
+    """
+    FIX: keep the user's presence TTL refreshed while the WS is open.
+    Without this, presence_service.set_online (TTL=60s) expires and
+    the user appears offline even though they're connected.
+    """
+    try:
+        while True:
+            await asyncio.sleep(30)
+            try:
+                await presence_service.set_online(user_id)
+            except Exception:
+                logging.exception("Presence heartbeat refresh failed")
+    except asyncio.CancelledError:
+        raise
+
 
 @router.websocket("/ws/{partner_user_id}")
 async def chat_presence_websocket(
@@ -672,6 +748,7 @@ async def chat_presence_websocket(
     current_user = None
     partner = None
     registered = False
+    heartbeat_task = None                     # FIX
 
     try:
         # ---------- AUTH ----------
@@ -748,6 +825,12 @@ async def chat_presence_websocket(
         await chat_manager.connect(current_user.id, websocket)
         registered = True
 
+        # FIX: start presence heartbeat so TTL never expires
+        heartbeat_task = asyncio.create_task(
+            _presence_heartbeat(current_user.id),
+            name=f"chat-presence-{current_user.id}",
+        )
+
         partner_online = await presence_service.is_online(partner_id)
 
         await websocket.send_json({
@@ -777,6 +860,15 @@ async def chat_presence_websocket(
                     receiver_id=partner_id,
                     is_typing=payload.get("typing") is True,
                 )
+
+            elif payload.get("type") == "ping":
+                # FIX: client-initiated heartbeat also refreshes presence
+                await presence_service.set_online(current_user.id)
+                try:
+                    await websocket.send_json({"type": "pong"})
+                except Exception:
+                    pass
+
             elif payload.get("type") == "delivered":
                 message_id = payload.get("message_id")
 
@@ -835,15 +927,21 @@ async def chat_presence_websocket(
                         },
                     )
 
-    
-
-                
-
     except WebSocketDisconnect:
         pass
     except Exception:
         logging.exception("Chat WS error")
     finally:
+        # FIX: always cancel heartbeat before teardown
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logging.exception("Presence heartbeat shutdown error")
+
         if registered and current_user is not None:
             went_offline = await chat_manager.disconnect(current_user.id, websocket)
 
@@ -914,6 +1012,10 @@ async def mark_chat_read(
         message.is_read = 1
 
     db.commit()
+
+    # FIX: clear the per-conversation unread counter
+    await message_cache.clear_unread(current_user.id, chat_user.id)
+
     return {"success": True, "marked_read": len(messages)}
 
 

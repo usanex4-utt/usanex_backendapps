@@ -2403,7 +2403,20 @@ class ChatMessage(Base):
 
 
 
+class UserDeviceToken(Base):
+    __tablename__ = "user_device_tokens"
 
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, index=True, nullable=False)
+    fcm_token = Column(String(512), unique=True, nullable=False, index=True)
+    device_type = Column(String(20), nullable=False, default="web") # "web", "android", "ios"
+    created_at = Column(DateTime, nullable=False, default=utcnow)
+    updated_at = Column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "fcm_token", name="uq_user_fcm_token"),
+        Index("ix_device_tokens_user", "user_id"),
+    )
 
 
 

@@ -180,8 +180,6 @@ def get_follow(db: Session, follower_id: int, following_id: int):
     )
 
 
-
-
 # ============================================================
 # FOLLOW USER
 # ============================================================
@@ -245,6 +243,7 @@ async def follow_user(
 
         # ----------------------------------------------------
         # CREATE FOLLOW NOTIFICATION
+        # (connection_request_id stays NULL for follows)
         # ----------------------------------------------------
 
         notif = ConnectionNotification(
@@ -279,7 +278,6 @@ async def follow_user(
     except Exception:
         db.rollback()
         raise
-
 
 
 # ============================================================
@@ -396,6 +394,25 @@ async def send_connection_request(body: ConnectionRequestBody, request: Request,
     db.add(notification)
     db.commit()
 
+    # FCM push (optional — no-op if fcm_service not installed)
+    try:
+        from ..services.fcm_service import send_push_to_user
+        await send_push_to_user(
+            db=db,
+            user_id=target_user.id,
+            title="New Connection Request",
+            body=f"{current_user.name} wants to connect with you",
+            data={
+                "type": "connection_request",
+                "request_id": str(request_row.id),
+                "sender_id": str(current_user.id),
+            },
+        )
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
     return {"success": True, "status": "pending_sent", "message": "Connection request sent", "request_id": request_row.id, "notification_id": notification.id}
 
 
@@ -467,6 +484,24 @@ async def accept_connection_request(request_id: int, request: Request, db: Sessi
     db.add(accepted_notification)
     db.commit()
 
+    # FCM push to the original sender
+    try:
+        from ..services.fcm_service import send_push_to_user
+        await send_push_to_user(
+            db=db,
+            user_id=connection_request.sender_id,
+            title="Connection Accepted",
+            body=f"{current_user.name} accepted your connection request",
+            data={
+                "type": "connection_accepted",
+                "sender_id": str(current_user.id),
+            },
+        )
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
     return {"success": True, "status": "connected", "message": "Connection accepted", "connection": True}
 
 
@@ -514,14 +549,37 @@ async def reject_connection_request(request_id: int, request: Request, db: Sessi
 # LEGACY ACCEPT / REJECT
 # ============================================================
 
+# FIX: these legacy routes receive a ConnectionNotification.id
+# (not a ConnectionRequest.id). Resolve the request id first.
+
 @router.post("/accept")
 async def accept_compatibility(body: ActionBody, request: Request, db: Session = Depends(get_db)):
-    return await accept_connection_request(body.notification_id, request, db)
+    notification = (
+        db.query(ConnectionNotification)
+        .filter(ConnectionNotification.id == body.notification_id)
+        .first()
+    )
+    if notification is None or notification.connection_request_id is None:
+        raise HTTPException(status_code=404, detail="Notification not found")
+
+    return await accept_connection_request(
+        notification.connection_request_id, request, db
+    )
 
 
 @router.post("/reject")
 async def reject_compatibility(body: ActionBody, request: Request, db: Session = Depends(get_db)):
-    return await reject_connection_request(body.notification_id, request, db)
+    notification = (
+        db.query(ConnectionNotification)
+        .filter(ConnectionNotification.id == body.notification_id)
+        .first()
+    )
+    if notification is None or notification.connection_request_id is None:
+        raise HTTPException(status_code=404, detail="Notification not found")
+
+    return await reject_connection_request(
+        notification.connection_request_id, request, db
+    )
 
 
 # ============================================================
@@ -561,9 +619,6 @@ async def get_connection_requests(request: Request, db: Session = Depends(get_db
     return {"success": True, "requests": result}
 
 
-
-
-
 # ============================================================
 # NOTIFICATIONS
 # ============================================================
@@ -589,10 +644,6 @@ async def get_connection_notifications(
 
     for row in rows:
 
-        # ----------------------------------------------------
-        # GET SENDER
-        # ----------------------------------------------------
-
         sender = (
             db.query(User)
             .filter(User.id == row.sender_id)
@@ -601,10 +652,6 @@ async def get_connection_notifications(
 
         if sender is None:
             continue
-
-        # ----------------------------------------------------
-        # GET CONNECTION REQUEST
-        # ----------------------------------------------------
 
         request_row = None
 
@@ -617,73 +664,48 @@ async def get_connection_notifications(
                 .first()
             )
 
-        # ----------------------------------------------------
-        # NOTIFICATION MESSAGE
-        # ----------------------------------------------------
-
         if row.notification_type == "connection_request":
-
             message = (
                 f"Request sent by @{sender.username} "
                 f"({sender.user_id})"
             )
-
         elif row.notification_type == "connection_accepted":
-
             message = (
                 f"@{sender.username} accepted your connection request."
             )
-
         elif row.notification_type == "connection_rejected":
-
             message = (
                 f"@{sender.username} rejected your connection request."
             )
-
         elif row.notification_type == "follow":
-
             message = (
                 f"@{sender.username} started following you."
             )
-
         else:
-
             message = "You have a new notification."
-
-        # ----------------------------------------------------
-        # APPEND NOTIFICATION
-        # ----------------------------------------------------
 
         result.append({
             "id": row.id,
             "notification_id": row.id,
-
             "type": row.notification_type,
             "notification_type": row.notification_type,
-
             "sender_id": sender.id,
             "sender_user_id": sender.user_id,
             "sender_username": sender.username,
             "sender_name": sender.name,
-
             "sender_profile_picture": sender.profile_photo,
-
             "message": message,
-
             "connection_request_id": (
                 request_row.id
                 if request_row
                 else row.connection_request_id
             ),
-
             "request_id": (
                 request_row.id
                 if request_row
                 else row.connection_request_id
             ),
-
             "is_read": bool(row.is_read),
-
             "created_at": (
                 row.created_at.isoformat()
                 if row.created_at
@@ -695,7 +717,6 @@ async def get_connection_notifications(
         "success": True,
         "notifications": result
     }
-
 
 
 # ============================================================
@@ -795,9 +816,6 @@ async def remove_personal_category(connected_user_id: str, request: Request, db:
 # ============================================================
 # HOME CONNECTIONS
 # ============================================================
-# BOTH routes defined (with and without slash) + redirect_slashes=False
-# ensures no 307 redirect loops from ANY client (web, mobile, curl)
-# ============================================================
 
 @router.get("")
 @router.get("/")
@@ -847,6 +865,7 @@ async def get_connections(request: Request, db: Session = Depends(get_db)):
 
     return {"success": True, "users": users, "connections": users}
 
+
 @router.post("/request/cancel")
 async def cancel_connection_request(
     body: ConnectionRequestBody,
@@ -870,10 +889,9 @@ async def cancel_connection_request(
     outgoing.status = "cancelled"
     outgoing.updated_at = datetime.utcnow()
 
-    # optional: mark related notification read / soft-hide
     notif = get_latest_notification_for_request(db, outgoing.id)
     if notif is not None and hasattr(notif, "is_read"):
-        notif.is_read = True
+        notif.is_read = 1     # FIX: int (was `True` — inconsistent with every other write)
 
     db.commit()
 
