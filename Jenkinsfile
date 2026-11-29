@@ -21,11 +21,11 @@ pipeline {
 
         stage('2. Setup Environment') {
             steps {
-                echo 'Setting up Python environment...'
-                sh '''
-                    python3 -m venv venv
-                    . venv/bin/activate
-                    pip install --upgrade pip
+                echo 'Setting up Python environment on Windows...'
+                bat '''
+                    python -m venv .venv
+                    call .venv\\Scripts\\activate.bat
+                    python -m pip install --upgrade pip
                 '''
             }
         }
@@ -33,8 +33,8 @@ pipeline {
         stage('3. Install Dependencies') {
             steps {
                 echo 'Installing requirements...'
-                sh '''
-                    . venv/bin/activate
+                bat '''
+                    call .venv\\Scripts\\activate.bat
                     pip install -r requirements.txt
                 '''
             }
@@ -44,8 +44,8 @@ pipeline {
             steps {
                 echo 'Running basic health check tests...'
                 // Hum ek temporary test script chala rahe hain taaki fail na ho
-                sh '''
-                    . venv/bin/activate
+                bat '''
+                    call .venv\\Scripts\\activate.bat
                     python -c "import backend.main; print('App imports successfully!')"
                 '''
             }
@@ -54,7 +54,7 @@ pipeline {
         stage('5. Deploy to Render') {
             steps {
                 echo 'Triggering Render Deployment...'
-                sh 'curl -s -X POST $RENDER_DEPLOY_HOOK'
+                bat 'curl -s -X POST "%RENDER_DEPLOY_HOOK%"'
             }
         }
     }
