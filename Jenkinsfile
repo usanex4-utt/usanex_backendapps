@@ -2,8 +2,9 @@ pipeline {
     agent any
 
     environment {
-        // Render Dashboard > Settings > Deploy Hook se apna URL yahan daalein
         RENDER_DEPLOY_HOOK = 'https://api.render.com/deploy/srv-dbj4730473hc73b4hc6g?key=5pBEpTr3eLI'
+        JIRA_BASE_URL      = 'https://usanex.atlassian.net'
+        JIRA_ISSUE_KEY     = 'KAN-3'
     }
 
     options {
@@ -24,8 +25,7 @@ pipeline {
                 echo 'Setting up Python environment on Windows...'
                 bat '''
                     python -m venv .venv
-                    call .venv\\Scripts\\activate.bat
-                    python -m pip install --upgrade pip
+                    .venv\\Scripts\\python.exe -m pip install --upgrade pip
                 '''
             }
         }
@@ -34,8 +34,7 @@ pipeline {
             steps {
                 echo 'Installing requirements...'
                 bat '''
-                    call .venv\\Scripts\\activate.bat
-                    pip install -r requirements.txt
+                    .venv\\Scripts\\pip.exe install -r requirements.txt
                 '''
             }
         }
@@ -43,10 +42,8 @@ pipeline {
         stage('4. Run Tests') {
             steps {
                 echo 'Running basic health check tests...'
-                // Hum ek temporary test script chala rahe hain taaki fail na ho
                 bat '''
-                    call .venv\\Scripts\\activate.bat
-                    python -c "import backend.main; print('App imports successfully!')"
+                    .venv\\Scripts\\python.exe -c "import backend.main; print('App imports successfully!')"
                 '''
             }
         }
@@ -54,7 +51,7 @@ pipeline {
         stage('5. Deploy to Render') {
             steps {
                 echo 'Triggering Render Deployment...'
-                bat 'curl -s -X POST "%RENDER_DEPLOY_HOOK%"'
+                bat 'curl --fail -s -X POST "%RENDER_DEPLOY_HOOK%"'
             }
         }
     }
@@ -62,9 +59,23 @@ pipeline {
     post {
         success {
             echo '✅ Success! Backend successfully deployed to Render.'
+            withCredentials([usernamePassword(credentialsId: 'jira-api-token', usernameVariable: 'JIRA_USER', passwordVariable: 'JIRA_TOKEN')]) {
+                bat '''
+                    curl --fail -s -u "%JIRA_USER%:%JIRA_TOKEN%" -X POST -H "Content-Type: application/json" ^
+                    -d "{\\"body\\": {\\"type\\": \\"doc\\", \\"version\\": 1, \\"content\\": [{\\"type\\": \\"paragraph\\", \\"content\\": [{\\"type\\": \\"text\\", \\"text\\": \\"Jenkins Build #%BUILD_NUMBER% PASSED and deployed to Render.\\"}]}]}}" ^
+                    "%JIRA_BASE_URL%/rest/api/3/issue/%JIRA_ISSUE_KEY%/comment"
+                '''
+            }
         }
         failure {
             echo '❌ Pipeline Failed. Check the logs above.'
+            withCredentials([usernamePassword(credentialsId: 'jira-api-token', usernameVariable: 'JIRA_USER', passwordVariable: 'JIRA_TOKEN')]) {
+                bat '''
+                    curl --fail -s -u "%JIRA_USER%:%JIRA_TOKEN%" -X POST -H "Content-Type: application/json" ^
+                    -d "{\\"body\\": {\\"type\\": \\"doc\\", \\"version\\": 1, \\"content\\": [{\\"type\\": \\"paragraph\\", \\"content\\": [{\\"type\\": \\"text\\", \\"text\\": \\"Jenkins Build #%BUILD_NUMBER% FAILED. Logs: %BUILD_URL%console\\"}]}]}}" ^
+                    "%JIRA_BASE_URL%/rest/api/3/issue/%JIRA_ISSUE_KEY%/comment"
+                '''
+            }
         }
     }
 }
