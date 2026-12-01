@@ -1,4 +1,7 @@
+
 from datetime import datetime
+
+import logging
 
 from fastapi import (
     APIRouter,
@@ -17,6 +20,7 @@ from ..database.models import (
     ConnectionRequest,
     UserConnection,
 )
+from ..services.fcm_service import send_push_to_user
 from .auth import get_current_user_from_request
 
 
@@ -24,6 +28,27 @@ router = APIRouter(
     prefix="/api/users",
     tags=["Users"],
 )
+
+logger = logging.getLogger(__name__)
+
+
+# =========================================================
+# AUTHENTICATION HELPER
+# =========================================================
+
+async def get_authenticated_user(request: Request, db: Session):
+    current_user = await get_current_user_from_request(
+        request=request,
+        db=db,
+    )
+
+    if current_user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required",
+        )
+
+    return current_user
 
 
 # =========================================================
@@ -35,116 +60,68 @@ def get_connection_status(
     current_user_id: int,
     target_user_id: int,
 ):
-    """
-    Relationship status between current user and target user.
-
-    Possible values:
-        connected
-        following
-        requested
-        request
-        rejected
-        none
-    """
-
-    # -----------------------------------------------------
-    # CONNECTED
-    # -----------------------------------------------------
-
     connection = (
         db.query(UserConnection)
         .filter(
             UserConnection.status == "connected",
             or_(
                 (
-                    UserConnection.user_one_id
-                    == current_user_id
-                )
-                & (
-                    UserConnection.user_two_id
-                    == target_user_id
+                    UserConnection.user_one_id == current_user_id
+                ) & (
+                    UserConnection.user_two_id == target_user_id
                 ),
                 (
-                    UserConnection.user_one_id
-                    == target_user_id
-                )
-                & (
-                    UserConnection.user_two_id
-                    == current_user_id
+                    UserConnection.user_one_id == target_user_id
+                ) & (
+                    UserConnection.user_two_id == current_user_id
                 ),
             ),
         )
         .first()
     )
 
-    if connection is not None:
+    if connection:
         return "connected"
-
-    # -----------------------------------------------------
-    # FOLLOWING
-    # -----------------------------------------------------
 
     following = (
         db.query(UserFollow)
         .filter(
-            UserFollow.follower_id
-            == current_user_id,
-            UserFollow.following_id
-            == target_user_id,
+            UserFollow.follower_id == current_user_id,
+            UserFollow.following_id == target_user_id,
         )
         .first()
     )
 
-    if following is not None:
+    if following:
         return "following"
-
-    # -----------------------------------------------------
-    # CONNECTION REQUEST
-    # -----------------------------------------------------
 
     request_row = (
         db.query(ConnectionRequest)
         .filter(
             or_(
                 (
-                    ConnectionRequest.sender_id
-                    == current_user_id
-                )
-                & (
-                    ConnectionRequest.receiver_id
-                    == target_user_id
+                    ConnectionRequest.sender_id == current_user_id
+                ) & (
+                    ConnectionRequest.receiver_id == target_user_id
                 ),
                 (
-                    ConnectionRequest.sender_id
-                    == target_user_id
-                )
-                & (
-                    ConnectionRequest.receiver_id
-                    == current_user_id
+                    ConnectionRequest.sender_id == target_user_id
+                ) & (
+                    ConnectionRequest.receiver_id == current_user_id
                 ),
             )
         )
-        .order_by(
-            ConnectionRequest.id.desc()
-        )
+        .order_by(ConnectionRequest.id.desc())
         .first()
     )
 
-    if request_row is not None:
+    if request_row:
+        if request_row.status == "pending":
+            if request_row.sender_id == current_user_id:
+                return "requested"
 
-        if (
-            request_row.status == "pending"
-            and request_row.sender_id
-            == current_user_id
-        ):
-            return "requested"
-
-        if (
-            request_row.status == "pending"
-            and request_row.receiver_id
-            == current_user_id
-        ):
-            return "request"
+            if request_row.receiver_id == current_user_id:
+                return "request"
 
         if request_row.status == "rejected":
             return "rejected"
@@ -162,26 +139,22 @@ def is_following(
     following_id: int,
 ) -> bool:
 
-    row = (
+    return (
         db.query(UserFollow)
         .filter(
             UserFollow.follower_id == follower_id,
             UserFollow.following_id == following_id,
         )
         .first()
+        is not None
     )
-
-    return row is not None
 
 
 # =========================================================
 # FOLLOWERS COUNT
 # =========================================================
 
-def get_followers_count(
-    db: Session,
-    user_id: int,
-) -> int:
+def get_followers_count(db: Session, user_id: int) -> int:
 
     count = (
         db.query(func.count(UserFollow.id))
@@ -198,10 +171,7 @@ def get_followers_count(
 # FOLLOWING COUNT
 # =========================================================
 
-def get_following_count(
-    db: Session,
-    user_id: int,
-) -> int:
+def get_following_count(db: Session, user_id: int) -> int:
 
     count = (
         db.query(func.count(UserFollow.id))
@@ -215,6 +185,40 @@ def get_following_count(
 
 
 # =========================================================
+# PUSH NOTIFICATION HELPER
+# =========================================================
+
+async def send_follow_notification(
+    db: Session,
+    current_user: User,
+    target_user: User,
+):
+    """
+    Send FCM notification after successful follow.
+    Notification failure must not undo the follow.
+    """
+
+    try:
+        await send_push_to_user(
+            db=db,
+            user_id=target_user.id,
+            title="New follower",
+            body=f"{current_user.name or current_user.username} started following you",
+            data={
+                "type": "follow",
+                "sender_id": str(current_user.id),
+                "sender_user_id": str(current_user.user_id),
+            },
+        )
+
+    except Exception:
+        logger.exception(
+            "Failed to send follow notification to user %s",
+            target_user.id,
+        )
+
+
+# =========================================================
 # FOLLOW USER
 # =========================================================
 
@@ -224,30 +228,15 @@ async def follow_user(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """
-    Follow another Usanex user.
-    """
 
-    current_user = await get_current_user_from_request(
-        request=request,
-        db=db,
+    current_user = await get_authenticated_user(
+        request,
+        db,
     )
-
-    if current_user is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required",
-        )
-
-    # -----------------------------------------------------
-    # TARGET USER
-    # -----------------------------------------------------
 
     target_user = (
         db.query(User)
-        .filter(
-            User.user_id == user_id
-        )
+        .filter(User.user_id == user_id)
         .first()
     )
 
@@ -257,60 +246,71 @@ async def follow_user(
             detail="User not found",
         )
 
-    # -----------------------------------------------------
-    # CANNOT FOLLOW SELF
-    # -----------------------------------------------------
-
     if target_user.id == current_user.id:
         raise HTTPException(
             status_code=400,
             detail="You cannot follow yourself",
         )
 
-    # -----------------------------------------------------
-    # ALREADY FOLLOWING
-    # -----------------------------------------------------
-
     existing_follow = (
         db.query(UserFollow)
         .filter(
-            UserFollow.follower_id
-            == current_user.id,
-
-            UserFollow.following_id
-            == target_user.id,
+            UserFollow.follower_id == current_user.id,
+            UserFollow.following_id == target_user.id,
         )
         .first()
     )
 
-    if existing_follow is not None:
+    if existing_follow:
 
         return {
             "success": True,
             "message": "Already following",
             "following": True,
-            "followers_count":
-                get_followers_count(
-                    db,
-                    target_user.id,
-                ),
+            "followers_count": get_followers_count(
+                db,
+                target_user.id,
+            ),
+            "following_count": get_following_count(
+                db,
+                current_user.id,
+            ),
         }
 
     # -----------------------------------------------------
     # CREATE FOLLOW
     # -----------------------------------------------------
 
-    follow = UserFollow(
-        follower_id=current_user.id,
-        following_id=target_user.id,
-        created_at=datetime.utcnow(),
+    try:
+        follow = UserFollow(
+            follower_id=current_user.id,
+            following_id=target_user.id,
+            created_at=datetime.utcnow(),
+        )
+
+        db.add(follow)
+        db.commit()
+        db.refresh(follow)
+
+    except Exception:
+        db.rollback()
+
+        logger.exception("Failed to create follow")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to follow user",
+        )
+
+    # -----------------------------------------------------
+    # SEND PUSH NOTIFICATION
+    # -----------------------------------------------------
+
+    await send_follow_notification(
+        db=db,
+        current_user=current_user,
+        target_user=target_user,
     )
-
-    db.add(follow)
-
-    db.commit()
-
-    db.refresh(follow)
 
     # -----------------------------------------------------
     # RESPONSE
@@ -320,16 +320,14 @@ async def follow_user(
         "success": True,
         "message": "User followed successfully",
         "following": True,
-        "followers_count":
-            get_followers_count(
-                db,
-                target_user.id,
-            ),
-        "following_count":
-            get_following_count(
-                db,
-                current_user.id,
-            ),
+        "followers_count": get_followers_count(
+            db,
+            target_user.id,
+        ),
+        "following_count": get_following_count(
+            db,
+            current_user.id,
+        ),
     }
 
 
@@ -343,30 +341,15 @@ async def unfollow_user(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """
-    Unfollow another Usanex user.
-    """
 
-    current_user = await get_current_user_from_request(
-        request=request,
-        db=db,
+    current_user = await get_authenticated_user(
+        request,
+        db,
     )
-
-    if current_user is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required",
-        )
-
-    # -----------------------------------------------------
-    # TARGET USER
-    # -----------------------------------------------------
 
     target_user = (
         db.query(User)
-        .filter(
-            User.user_id == user_id
-        )
+        .filter(User.user_id == user_id)
         .first()
     )
 
@@ -376,25 +359,14 @@ async def unfollow_user(
             detail="User not found",
         )
 
-    # -----------------------------------------------------
-    # FIND FOLLOW
-    # -----------------------------------------------------
-
     follow = (
         db.query(UserFollow)
         .filter(
-            UserFollow.follower_id
-            == current_user.id,
-
-            UserFollow.following_id
-            == target_user.id,
+            UserFollow.follower_id == current_user.id,
+            UserFollow.following_id == target_user.id,
         )
         .first()
     )
-
-    # -----------------------------------------------------
-    # NOT FOLLOWING
-    # -----------------------------------------------------
 
     if follow is None:
 
@@ -402,39 +374,36 @@ async def unfollow_user(
             "success": True,
             "message": "You are not following this user",
             "following": False,
-            "followers_count":
-                get_followers_count(
-                    db,
-                    target_user.id,
-                ),
+            "followers_count": get_followers_count(
+                db,
+                target_user.id,
+            ),
         }
 
-    # -----------------------------------------------------
-    # DELETE FOLLOW
-    # -----------------------------------------------------
+    try:
+        db.delete(follow)
+        db.commit()
 
-    db.delete(follow)
+    except Exception:
+        db.rollback()
 
-    db.commit()
-
-    # -----------------------------------------------------
-    # RESPONSE
-    # -----------------------------------------------------
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to unfollow user",
+        )
 
     return {
         "success": True,
         "message": "User unfollowed successfully",
         "following": False,
-        "followers_count":
-            get_followers_count(
-                db,
-                target_user.id,
-            ),
-        "following_count":
-            get_following_count(
-                db,
-                current_user.id,
-            ),
+        "followers_count": get_followers_count(
+            db,
+            target_user.id,
+        ),
+        "following_count": get_following_count(
+            db,
+            current_user.id,
+        ),
     }
 
 
@@ -448,27 +417,15 @@ async def follow_status(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """
-    Get follow status between current user
-    and target user.
-    """
 
-    current_user = await get_current_user_from_request(
-        request=request,
-        db=db,
+    current_user = await get_authenticated_user(
+        request,
+        db,
     )
-
-    if current_user is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required",
-        )
 
     target_user = (
         db.query(User)
-        .filter(
-            User.user_id == user_id
-        )
+        .filter(User.user_id == user_id)
         .first()
     )
 
@@ -484,38 +441,32 @@ async def follow_status(
             "success": True,
             "is_self": True,
             "following": False,
-            "followers_count":
-                get_followers_count(
-                    db,
-                    target_user.id,
-                ),
-            "following_count":
-                get_following_count(
-                    db,
-                    target_user.id,
-                ),
+            "followers_count": get_followers_count(
+                db,
+                target_user.id,
+            ),
+            "following_count": get_following_count(
+                db,
+                target_user.id,
+            ),
         }
-
-    following = is_following(
-        db=db,
-        follower_id=current_user.id,
-        following_id=target_user.id,
-    )
 
     return {
         "success": True,
         "is_self": False,
-        "following": following,
-        "followers_count":
-            get_followers_count(
-                db,
-                target_user.id,
-            ),
-        "following_count":
-            get_following_count(
-                db,
-                target_user.id,
-            ),
+        "following": is_following(
+            db,
+            current_user.id,
+            target_user.id,
+        ),
+        "followers_count": get_followers_count(
+            db,
+            target_user.id,
+        ),
+        "following_count": get_following_count(
+            db,
+            target_user.id,
+        ),
     }
 
 
@@ -526,42 +477,20 @@ async def follow_status(
 @router.get("/people")
 async def get_people(
     request: Request,
-    limit: int = Query(
-        default=20,
-        ge=1,
-        le=50,
-    ),
-    offset: int = Query(
-        default=0,
-        ge=0,
-    ),
+    limit: int = Query(default=20, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ):
-    """
-    Get users for Home / People list.
 
-    Current logged-in user is excluded.
-    """
-
-    current_user = await get_current_user_from_request(
-        request=request,
-        db=db,
+    current_user = await get_authenticated_user(
+        request,
+        db,
     )
-
-    if current_user is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required",
-        )
 
     users = (
         db.query(User)
-        .filter(
-            User.id != current_user.id
-        )
-        .order_by(
-            User.id.desc()
-        )
+        .filter(User.id != current_user.id)
+        .order_by(User.id.desc())
         .offset(offset)
         .limit(limit)
         .all()
@@ -571,70 +500,52 @@ async def get_people(
 
     for user in users:
 
-        connection_status = (
-            get_connection_status(
-                db=db,
-                current_user_id=current_user.id,
-                target_user_id=user.id,
-            )
-        )
+        result.append({
+            "id": user.id,
+            "username": user.username,
+            "user_id": user.user_id,
+            "name": user.name,
+            "profile_photo": user.profile_photo,
+            "bio": user.bio,
 
-        following = is_following(
-            db=db,
-            follower_id=current_user.id,
-            following_id=user.id,
-        )
+            "connection_status": get_connection_status(
+                db,
+                current_user.id,
+                user.id,
+            ),
 
-        result.append(
-            {
-                "id": user.id,
+            "following": is_following(
+                db,
+                current_user.id,
+                user.id,
+            ),
 
-                "username":
-                    user.username,
+            "followers_count": get_followers_count(
+                db,
+                user.id,
+            ),
 
-                "user_id":
-                    user.user_id,
-
-                "name":
-                    user.name,
-
-                "profile_photo":
-                    user.profile_photo,
-
-                "bio":
-                    user.bio,
-
-                "connection_status":
-                    connection_status,
-
-                "following":
-                    following,
-
-                "followers_count":
-                    get_followers_count(
-                        db,
-                        user.id,
-                    ),
-
-                "following_count":
-                    get_following_count(
-                        db,
-                        user.id,
-                    ),
-            }
-        )
+            "following_count": get_following_count(
+                db,
+                user.id,
+            ),
+        })
 
     return {
         "success": True,
-
         "users": result,
-
         "pagination": {
             "limit": limit,
             "offset": offset,
             "count": len(result),
         },
     }
+
+
+# =========================================================
+# GET FOLLOWERS
+# =========================================================
+
 @router.get("/{user_id}/followers")
 async def get_user_followers(
     user_id: str,
@@ -643,35 +554,72 @@ async def get_user_followers(
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ):
-    current_user = await get_current_user_from_request(request=request, db=db)
-    if current_user is None:
-        raise HTTPException(status_code=401, detail="Authentication required")
 
-    target = db.query(User).filter(User.user_id == user_id).first()
-    if not target:
-        raise HTTPException(status_code=404, detail="User not found")
+    current_user = await get_authenticated_user(
+        request,
+        db,
+    )
+
+    target = (
+        db.query(User)
+        .filter(User.user_id == user_id)
+        .first()
+    )
+
+    if target is None:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found",
+        )
 
     rows = (
         db.query(User)
-        .join(UserFollow, UserFollow.follower_id == User.id)
-        .filter(UserFollow.following_id == target.id)
-        .order_by(UserFollow.created_at.desc())
-        .offset(offset).limit(limit).all()
+        .join(
+            UserFollow,
+            UserFollow.follower_id == User.id,
+        )
+        .filter(
+            UserFollow.following_id == target.id,
+        )
+        .order_by(
+            UserFollow.created_at.desc()
+        )
+        .offset(offset)
+        .limit(limit)
+        .all()
     )
 
     users = []
-    for u in rows:
-        following = is_following(db=db, follower_id=current_user.id, following_id=u.id)
+
+    for user in rows:
+
         users.append({
-            "user_id": u.user_id,
-            "name": u.name,
-            "username": u.username,
-            "profile_photo": u.profile_photo,
-            "is_following": following,  # True = already following → hide Follow back
+            "user_id": user.user_id,
+            "name": user.name,
+            "username": user.username,
+            "profile_photo": user.profile_photo,
+
+            "is_following": is_following(
+                db,
+                current_user.id,
+                user.id,
+            ),
         })
 
-    return {"success": True, "users": users}
+    return {
+        "success": True,
+        "users": users,
+        "pagination": {
+            "limit": limit,
+            "offset": offset,
+            "count": len(users),
+        },
+    }
 
+
+# =========================================================
+# GET FOLLOWING
+# =========================================================
 
 @router.get("/{user_id}/following")
 async def get_user_following(
@@ -681,31 +629,64 @@ async def get_user_following(
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ):
-    current_user = await get_current_user_from_request(request=request, db=db)
-    if current_user is None:
-        raise HTTPException(status_code=401, detail="Authentication required")
 
-    target = db.query(User).filter(User.user_id == user_id).first()
-    if not target:
-        raise HTTPException(status_code=404, detail="User not found")
+    current_user = await get_authenticated_user(
+        request,
+        db,
+    )
+
+    target = (
+        db.query(User)
+        .filter(User.user_id == user_id)
+        .first()
+    )
+
+    if target is None:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found",
+        )
 
     rows = (
         db.query(User)
-        .join(UserFollow, UserFollow.following_id == User.id)
-        .filter(UserFollow.follower_id == target.id)
-        .order_by(UserFollow.created_at.desc())
-        .offset(offset).limit(limit).all()
+        .join(
+            UserFollow,
+            UserFollow.following_id == User.id,
+        )
+        .filter(
+            UserFollow.follower_id == target.id,
+        )
+        .order_by(
+            UserFollow.created_at.desc()
+        )
+        .offset(offset)
+        .limit(limit)
+        .all()
     )
 
     users = []
-    for u in rows:
-        following = is_following(db=db, follower_id=current_user.id, following_id=u.id)
+
+    for user in rows:
+
         users.append({
-            "user_id": u.user_id,
-            "name": u.name,
-            "username": u.username,
-            "profile_photo": u.profile_photo,
-            "is_following": following,
+            "user_id": user.user_id,
+            "name": user.name,
+            "username": user.username,
+            "profile_photo": user.profile_photo,
+
+            "is_following": is_following(
+                db,
+                current_user.id,
+                user.id,
+            ),
         })
 
-    return {"success": True, "users": users}
+    return {
+        "success": True,
+        "users": users,
+        "pagination": {
+            "limit": limit,
+            "offset": offset,
+            "count": len(users),
+        },
+    }

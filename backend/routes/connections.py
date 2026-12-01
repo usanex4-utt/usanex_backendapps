@@ -1,4 +1,5 @@
 from datetime import datetime
+import logging
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -17,6 +18,8 @@ from ..database.models import (
     UserConnectionCategory,
 )
 from .auth import get_current_user_from_request
+
+logger = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -339,6 +342,7 @@ async def get_follow_counts(user_id: str, request: Request, db: Session = Depend
 # ============================================================
 
 @router.post("/request")
+@router.post("/request/send")  # Backward-compatible alias
 async def send_connection_request(body: ConnectionRequestBody, request: Request, db: Session = Depends(get_db)):
     current_user = await get_authenticated_user(request, db)
     target_user = db.query(User).filter(User.user_id == body.user_id.strip()).first()
@@ -394,24 +398,31 @@ async def send_connection_request(body: ConnectionRequestBody, request: Request,
     db.add(notification)
     db.commit()
 
-    # FCM push (optional — no-op if fcm_service not installed)
+    # Send FCM push after the database transaction has committed.
+    # A push failure must not undo or fail the successfully-created request.
     try:
         from ..services.fcm_service import send_push_to_user
+
         await send_push_to_user(
             db=db,
-            user_id=target_user.id,
-            title="New Connection Request",
-            body=f"{current_user.name} wants to connect with you",
+            user_id=target_user.id,  # Internal User.id, not public User.user_id
+            title="New connection request",
+            body=f"{current_user.name or current_user.username} wants to connect with you",
             data={
                 "type": "connection_request",
-                "request_id": str(request_row.id),
                 "sender_id": str(current_user.id),
+                "request_id": str(request_row.id),
             },
         )
     except ImportError:
-        pass
+        logger.warning(
+            "FCM service is not available; connection request was saved without push notification."
+        )
     except Exception:
-        pass
+        logger.exception(
+            "FCM push failed for connection request id=%s; request was still saved.",
+            request_row.id,
+        )
 
     return {"success": True, "status": "pending_sent", "message": "Connection request sent", "request_id": request_row.id, "notification_id": notification.id}
 
@@ -498,9 +509,12 @@ async def accept_connection_request(request_id: int, request: Request, db: Sessi
             },
         )
     except ImportError:
-        pass
+        logger.warning("FCM service is not available; connection accepted without push notification.")
     except Exception:
-        pass
+        logger.exception(
+            "FCM push failed for accepted connection request id=%s.",
+            connection_request.id,
+        )
 
     return {"success": True, "status": "connected", "message": "Connection accepted", "connection": True}
 

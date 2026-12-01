@@ -1,4 +1,3 @@
-
 # =========================================================
 # USANEX — FASTAPI APPLICATION ENTRY POINT
 # =========================================================
@@ -35,9 +34,6 @@ from .database.database import engine, Base
 
 from .database import models          # noqa: F401
 from .database import couple_models   # noqa: F401
-
-# IMPORTANT:
-# Registers knowledge_chunks table and pgvector model
 from .database import rag_models      # noqa: F401
 
 from .database.migrate import run_migrations
@@ -63,6 +59,13 @@ from .websocket.redis_manager import redis_ws_manager
 
 
 # =========================================================
+# FIREBASE IMPORT
+# =========================================================
+
+from .firebase_init import init_firebase
+
+
+# =========================================================
 # ROUTER IMPORTS
 # =========================================================
 
@@ -82,7 +85,8 @@ from .routes import (
     moment,
     admin_auth,
     admin_dashboard,
-     admin_nexa,
+    admin_nexa,
+    notifications,
 )
 
 
@@ -143,83 +147,71 @@ async def lifespan(app: FastAPI):
     print("[Usanex] Starting application...")
 
     # -----------------------------------------------------
-    # 0. ENABLE PGVECTOR EXTENSION
-    # MUST RUN BEFORE TABLE CREATION
+    # 0. FIREBASE ADMIN INITIALIZATION
+    # -----------------------------------------------------
+
+    init_firebase()
+    print("[Usanex] Firebase Admin initialized")
+
+    # -----------------------------------------------------
+    # 1. ENABLE PGVECTOR EXTENSION
     # -----------------------------------------------------
 
     with engine.begin() as conn:
-
         conn.execute(
-            _sql_text(
-                "CREATE EXTENSION IF NOT EXISTS vector"
-            )
+            _sql_text("CREATE EXTENSION IF NOT EXISTS vector")
         )
 
     print("[Usanex] pgvector extension ready")
 
     # -----------------------------------------------------
-    # 1. DATABASE SETUP
+    # 2. DATABASE SETUP & MIGRATIONS
     # -----------------------------------------------------
 
     Base.metadata.create_all(bind=engine)
-
     print("[Usanex] Database tables created successfully")
 
-    # -----------------------------------------------------
-    # 2. DATABASE MIGRATIONS
-    # -----------------------------------------------------
-
     run_migrations()
-
     print("[Usanex] Database migrations completed")
 
-    # -----------------------------------------------------
-    # 3. MOMENT SCHEMA MIGRATIONS
-    # -----------------------------------------------------
-
     run_moment_migrations()
-
     print("[Usanex] Moment schema ready")
 
     # -----------------------------------------------------
-    # 4. REDIS INITIALIZATION
+    # 3. REDIS INITIALIZATION & HEALTH CHECK
     # -----------------------------------------------------
 
     init_redis()
 
+    redis_ok = False
+    try:
+        redis_ok = await ping_redis()
+    except Exception as exc:
+        logger.warning("[Usanex] Redis ping raised error: %s", exc)
+
+    if redis_ok:
+        print("[Usanex] Redis Connected successfully")
+        try:
+            await redis_ws_manager.start()
+            print("[Usanex] WebSocket Redis Manager started")
+        except Exception as exc:
+            logger.warning("[Usanex] WebSocket Redis Manager failed to start: %s", exc)
+    else:
+        logger.warning("[Usanex] Redis is not reachable at startup; continuing in degraded mode")
+
     # -----------------------------------------------------
-    # 5. REDIS HEALTH CHECK
-    # -----------------------------------------------------
-
-    if not await ping_redis():
-        raise RuntimeError("Redis is not reachable!")
-
-    print("[Usanex] Redis Connected successfully")
-
-    # -----------------------------------------------------
-    # 6. START WEBSOCKET REDIS MANAGER
-    # -----------------------------------------------------
-
-    await redis_ws_manager.start()
-
-    print("[Usanex] WebSocket Redis Manager started")
-
-    # -----------------------------------------------------
-    # 7. SELF PING BACKGROUND TASK
+    # 4. SELF PING BACKGROUND TASK
     # -----------------------------------------------------
 
     async def self_ping():
 
-        url = (
-            "https://usanex-backendapps.onrender.com/health"
-        )
+        url = "https://usanex-backendapps.onrender.com/health"
 
         async with httpx.AsyncClient(timeout=20.0) as client:
 
             while True:
 
                 try:
-
                     await asyncio.sleep(600)
 
                     response = await client.get(url)
@@ -228,12 +220,10 @@ async def lifespan(app: FastAPI):
                     print("[Usanex] Self-ping successful")
 
                 except asyncio.CancelledError:
-
                     print("[Usanex] Self-ping task cancelled")
                     break
 
                 except Exception as e:
-
                     print(f"[Usanex] Self-ping failed: {e}")
 
     ping_task = asyncio.create_task(self_ping())
@@ -243,40 +233,29 @@ async def lifespan(app: FastAPI):
     # -----------------------------------------------------
 
     try:
-
         yield
 
     finally:
 
-        # -------------------------------------------------
-        # 8. CANCEL SELF-PING TASK
-        # -------------------------------------------------
-
         print("[Usanex] Stopping Self-ping task...")
-
         ping_task.cancel()
-
         try:
             await ping_task
         except asyncio.CancelledError:
             pass
 
-        # -------------------------------------------------
-        # 9. STOP WEBSOCKET REDIS MANAGER
-        # -------------------------------------------------
-
         print("[Usanex] Stopping WebSocket Redis Manager...")
+        try:
+            await redis_ws_manager.stop()
+        except Exception as exc:
+            logger.warning("[Usanex] Error stopping WebSocket Redis Manager: %s", exc)
 
-        await redis_ws_manager.stop()
-
-        # -------------------------------------------------
-        # 10. CLOSE REDIS CONNECTION
-        # -------------------------------------------------
-
-        await close_redis()
+        try:
+            await close_redis()
+        except Exception as exc:
+            logger.warning("[Usanex] Error closing Redis: %s", exc)
 
         print("[Usanex] Redis Disconnected")
-
         print("[Usanex] Shutdown complete")
 
 
@@ -353,6 +332,8 @@ else:
 
 # =========================================================
 # MIDDLEWARE
+# Order matters: adding CORSMiddleware after CatchAllErrorMiddleware
+# ensures CORS headers are present even on unhandled 500 errors.
 # =========================================================
 
 app.add_middleware(CatchAllErrorMiddleware)
@@ -397,7 +378,8 @@ app.include_router(admin_moments.router)
 app.include_router(moment.router)
 app.include_router(admin_auth.router)
 app.include_router(admin_dashboard.router)
-app.include_router(admin_nexa.router)   
+app.include_router(admin_nexa.router)
+app.include_router(notifications.router)
 
 
 # =========================================================

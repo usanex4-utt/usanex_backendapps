@@ -1,21 +1,44 @@
 
 # =========================================================
 # USANEX - UPSTASH REDIS WEBSOCKET MANAGER
+# Production Hardened Version
 # backend/websocket/redis_manager.py
 # =========================================================
 
-import json
 import asyncio
+import json
 import logging
 
 from typing import Callable, Awaitable, Optional
 
-from redis.exceptions import RedisError
+from redis.exceptions import RedisError, TimeoutError as RedisTimeoutError
 
 from backend.core.redis_client import get_redis
 
+
 logger = logging.getLogger(__name__)
 
+
+# =========================================================
+# CONFIGURATION
+# =========================================================
+
+PUBLISH_TIMEOUT = 8.0
+
+SUBSCRIBE_TIMEOUT = 10.0
+
+LISTENER_POLL_TIMEOUT = 1.0
+
+INITIAL_RECONNECT_DELAY = 1.0
+
+MAX_RECONNECT_DELAY = 30.0
+
+MAX_PUBLISH_RETRIES = 2
+
+
+# =========================================================
+# REDIS PUBSUB MANAGER
+# =========================================================
 
 class RedisPubSubManager:
 
@@ -34,6 +57,10 @@ class RedisPubSubManager:
 
         self._running = False
 
+        self._stopping = False
+
+        self._publish_lock = asyncio.Lock()
+
     # =====================================================
     # REGISTER CALLBACK
     # =====================================================
@@ -44,10 +71,29 @@ class RedisPubSubManager:
         callback: Callable[[dict], Awaitable[None]]
     ):
 
+        if not scope:
+            raise ValueError("Redis callback scope is required")
+
+        if not callable(callback):
+            raise TypeError("Redis callback must be callable")
+
         self._callbacks[scope] = callback
 
         logger.info(
             "Redis WS callback registered: %s",
+            scope
+        )
+
+    # =====================================================
+    # UNREGISTER CALLBACK
+    # =====================================================
+
+    def unregister(self, scope: str):
+
+        self._callbacks.pop(scope, None)
+
+        logger.info(
+            "Redis WS callback unregistered: %s",
             scope
         )
 
@@ -70,9 +116,44 @@ class RedisPubSubManager:
         self,
         message: dict,
         scope: str = "broadcast"
-    ):
+    ) -> bool:
 
-        r = get_redis()
+        if not isinstance(message, dict):
+            logger.error(
+                "Redis publish rejected: message must be a dict"
+            )
+            return False
+
+        if not scope:
+            scope = "broadcast"
+
+        # ---------------------------------------------
+        # GET SHARED REDIS CLIENT
+        # ---------------------------------------------
+
+        try:
+
+            r = get_redis()
+
+            if r is None:
+                logger.warning(
+                    "Redis unavailable: publish skipped (%s)",
+                    scope
+                )
+                return False
+
+        except Exception:
+
+            logger.exception(
+                "Could not obtain Redis client: %s",
+                scope
+            )
+
+            return False
+
+        # ---------------------------------------------
+        # SERIALIZE PAYLOAD
+        # ---------------------------------------------
 
         payload = dict(message)
 
@@ -80,19 +161,102 @@ class RedisPubSubManager:
 
         try:
 
-            await r.publish(
-                self.channel,
-                json.dumps(payload, ensure_ascii=False)
+            serialized = json.dumps(
+                payload,
+                ensure_ascii=False,
+                default=str
             )
 
-        except RedisError:
+        except (TypeError, ValueError):
 
             logger.exception(
-                "Redis publish failed for scope: %s",
+                "Redis payload serialization failed: %s",
                 scope
             )
 
-            raise
+            return False
+
+        # ---------------------------------------------
+        # PUBLISH WITH BOUNDED RETRIES
+        # ---------------------------------------------
+
+        # A timeout can happen after Redis has already
+        # processed PUBLISH. Retrying may duplicate delivery.
+        # Therefore, retry only errors where execution is
+        # known not to have reached the command response stage
+        # as a best-effort optimization.
+
+        for attempt in range(MAX_PUBLISH_RETRIES + 1):
+
+            try:
+
+                await asyncio.wait_for(
+                    r.publish(
+                        self.channel,
+                        serialized
+                    ),
+                    timeout=PUBLISH_TIMEOUT
+                )
+
+                return True
+
+            except asyncio.CancelledError:
+
+                raise
+
+            except (
+                RedisTimeoutError,
+                asyncio.TimeoutError,
+                TimeoutError
+            ):
+
+                logger.warning(
+                    "Redis publish timeout: scope=%s attempt=%s. "
+                    "Not retrying an ambiguous PUBLISH.",
+                    scope,
+                    attempt + 1
+                )
+
+                return False
+
+            except RedisError as exc:
+
+                if attempt >= MAX_PUBLISH_RETRIES:
+
+                    logger.error(
+                        "Redis publish failed: scope=%s error=%s",
+                        scope,
+                        exc
+                    )
+
+                    return False
+
+                delay = min(
+                    0.5 * (2 ** attempt),
+                    3.0
+                )
+
+                logger.warning(
+                    "Redis publish connection error: "
+                    "scope=%s attempt=%s retry_in=%.1fs error=%s",
+                    scope,
+                    attempt + 1,
+                    delay,
+                    exc
+                )
+
+                await asyncio.sleep(delay)
+
+            except Exception:
+
+                logger.exception(
+                    "Unexpected Redis publish error: %s",
+                    scope
+                )
+
+                return False
+
+        return False
 
     # =====================================================
     # START REDIS LISTENER
@@ -100,10 +264,15 @@ class RedisPubSubManager:
 
     async def start(self):
 
-        if self._running:
+        if self._listen_task and not self._listen_task.done():
+            logger.debug(
+                "Redis listener is already running"
+            )
             return
 
         self._running = True
+
+        self._stopping = False
 
         self._listen_task = asyncio.create_task(
             self._listen_forever(),
@@ -120,7 +289,7 @@ class RedisPubSubManager:
 
     async def _listen_forever(self):
 
-        backoff = 1
+        backoff = INITIAL_RECONNECT_DELAY
 
         while self._running:
 
@@ -128,33 +297,43 @@ class RedisPubSubManager:
 
                 await self._listen_loop()
 
-                if self._running:
+                if not self._running:
+                    break
 
-                    raise ConnectionError(
-                        "Redis listener stopped unexpectedly"
-                    )
-
-                backoff = 1
+                raise ConnectionError(
+                    "Redis listener stopped unexpectedly"
+                )
 
             except asyncio.CancelledError:
 
                 raise
 
-            except Exception as e:
+            except Exception:
 
-                logger.error(
-                    "Redis listener error: %s. "
-                    "Retrying in %s seconds.",
-                    e,
+                logger.exception(
+                    "Redis listener disconnected. "
+                    "Reconnecting in %.1f seconds.",
                     backoff
                 )
 
                 if not self._running:
                     break
 
-                await asyncio.sleep(backoff)
+                try:
 
-                backoff = min(backoff * 2, 30)
+                    await asyncio.sleep(backoff)
+
+                except asyncio.CancelledError:
+                    raise
+
+                backoff = min(
+                    backoff * 2,
+                    MAX_RECONNECT_DELAY
+                )
+
+        logger.info(
+            "Redis listener loop exited"
+        )
 
     # =====================================================
     # REDIS SUBSCRIBE LOOP
@@ -164,46 +343,76 @@ class RedisPubSubManager:
 
         r = get_redis()
 
-        self.pubsub = r.pubsub()
+        if r is None:
+            raise ConnectionError(
+                "Redis client is unavailable"
+            )
+
+        # redis-py PubSub automatically uses a dedicated
+        # connection from the Redis connection pool.
+
+        self.pubsub = r.pubsub(
+            ignore_subscribe_messages=True
+        )
 
         try:
 
-            await self.pubsub.subscribe(
-                self.channel
+            # -----------------------------------------
+            # SUBSCRIBE
+            # -----------------------------------------
+
+            await asyncio.wait_for(
+                self.pubsub.subscribe(
+                    self.channel
+                ),
+                timeout=SUBSCRIBE_TIMEOUT
             )
 
             logger.info(
-                "Subscribed to Upstash channel: %s",
+                "Subscribed to Redis channel: %s",
                 self.channel
             )
+
+            # -----------------------------------------
+            # LISTEN FOR MESSAGES
+            # -----------------------------------------
 
             while self._running:
 
                 message = await self.pubsub.get_message(
                     ignore_subscribe_messages=True,
-                    timeout=1.0
+                    timeout=LISTENER_POLL_TIMEOUT
                 )
 
                 if message is None:
-                    await asyncio.sleep(0.05)
                     continue
 
                 if message.get("type") != "message":
                     continue
 
-                # -----------------------------------------
+                # -------------------------------------
                 # DECODE MESSAGE
-                # -----------------------------------------
+                # -------------------------------------
+
+                raw_data = message.get("data")
 
                 try:
 
-                    data = json.loads(
-                        message["data"]
-                    )
+                    if isinstance(raw_data, bytes):
+                        raw_data = raw_data.decode("utf-8")
+
+                    data = json.loads(raw_data)
+
+                    if not isinstance(data, dict):
+                        raise ValueError(
+                            "Redis message must be a JSON object"
+                        )
 
                 except (
                     json.JSONDecodeError,
-                    TypeError
+                    UnicodeDecodeError,
+                    TypeError,
+                    ValueError
                 ):
 
                     logger.warning(
@@ -212,61 +421,82 @@ class RedisPubSubManager:
 
                     continue
 
-                # -----------------------------------------
-                # GET CALLBACK
-                # -----------------------------------------
+                # -------------------------------------
+                # GET SCOPE
+                # -------------------------------------
 
                 scope = data.get(
                     "scope",
                     "broadcast"
                 )
 
-                callback = self._callbacks.get(
-                    scope
-                )
+                # -------------------------------------
+                # GET CALLBACK
+                # -------------------------------------
+
+                callback = self._callbacks.get(scope)
+
+                # Legacy fallback:
+                # broadcast callback can handle other scopes.
 
                 if callback is None:
+                    callback = self._callbacks.get("broadcast")
+
+                if callback is None:
+                    logger.debug(
+                        "No Redis callback registered for scope: %s",
+                        scope
+                    )
                     continue
 
-                # -----------------------------------------
+                # -------------------------------------
                 # EXECUTE CALLBACK
-                # -----------------------------------------
+                # -------------------------------------
 
                 try:
 
                     await callback(data)
 
+                except asyncio.CancelledError:
+
+                    raise
+
                 except Exception:
 
                     logger.exception(
-                        "WebSocket callback failed: %s",
+                        "Redis WebSocket callback failed: %s",
                         scope
                     )
 
         finally:
 
-            if self.pubsub is not None:
+            # -----------------------------------------
+            # CLEANUP PUBSUB
+            # -----------------------------------------
+
+            current_pubsub = self.pubsub
+
+            self.pubsub = None
+
+            if current_pubsub is not None:
 
                 try:
 
-                    await self.pubsub.unsubscribe(
-                        self.channel
+                    await current_pubsub.aclose()
+
+                    logger.debug(
+                        "Redis PubSub connection closed"
                     )
 
-                except Exception:
-                    pass
+                except asyncio.CancelledError:
 
-                try:
-
-                    await self.pubsub.aclose()
+                    raise
 
                 except Exception:
 
                     logger.exception(
-                        "Redis PubSub close failed"
+                        "Redis PubSub cleanup failed"
                     )
-
-                self.pubsub = None
 
     # =====================================================
     # STOP REDIS LISTENER
@@ -276,13 +506,19 @@ class RedisPubSubManager:
 
         self._running = False
 
-        if self._listen_task is not None:
+        self._stopping = True
 
-            self._listen_task.cancel()
+        task = self._listen_task
+
+        if task is not None:
+
+            if not task.done():
+
+                task.cancel()
 
             try:
 
-                await self._listen_task
+                await task
 
             except asyncio.CancelledError:
                 pass
@@ -293,10 +529,24 @@ class RedisPubSubManager:
                     "Redis listener shutdown error"
                 )
 
-            self._listen_task = None
+            finally:
+
+                self._listen_task = None
 
         logger.info(
             "Upstash Redis WS listener stopped"
+        )
+
+    # =====================================================
+    # STATUS
+    # =====================================================
+
+    def is_running(self) -> bool:
+
+        return (
+            self._running
+            and self._listen_task is not None
+            and not self._listen_task.done()
         )
 
 
@@ -305,3 +555,4 @@ class RedisPubSubManager:
 # =========================================================
 
 redis_ws_manager = RedisPubSubManager()
+

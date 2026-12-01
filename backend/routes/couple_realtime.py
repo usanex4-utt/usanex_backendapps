@@ -11,7 +11,6 @@ import logging
 
 from datetime import datetime, timezone
 
-
 from fastapi import (
     APIRouter,
     WebSocket,
@@ -21,7 +20,7 @@ from fastapi import (
 from sqlalchemy.orm import Session
 
 from ..database.database import SessionLocal
-from ..database.models import User, UserSession
+from ..database.models import User
 from ..database.couple_models import (
     CouplePresence,
     utcnow,
@@ -32,7 +31,6 @@ from ..routes.auth import (
     get_valid_session,
 )
 
-# 👇 FIX: missing import that caused `NameError: name 'can_chat' is not defined`
 from ..services.access_control import (
     can_chat,
     CHAT_BLOCKED_MESSAGE,
@@ -182,6 +180,22 @@ def get_user_by_public_id(db: Session, public_user_id: str):
         .filter(User.user_id == public_user_id)
         .first()
     )
+
+
+def _mark_delivered_sync(message_id: int, receiver_id: int):
+    session = SessionLocal()
+    try:
+        return mark_message_delivered(session, message_id, receiver_id)
+    finally:
+        session.close()
+
+
+def _mark_seen_sync(message_id: int, receiver_id: int):
+    session = SessionLocal()
+    try:
+        return mark_message_seen(session, message_id, receiver_id)
+    finally:
+        session.close()
 
 
 # =========================================================
@@ -371,7 +385,6 @@ async def _handle_incoming_message(
     client_message_id = payload.get("client_message_id")
     reply_to_id = payload.get("reply_to_message_id")
 
-    # Validation
     if not content and not media_url:
         try:
             await websocket.send_json({
@@ -394,7 +407,6 @@ async def _handle_incoming_message(
             pass
         return
 
-    # Idempotency: same client_message_id from same user = same message
     idem_key = None
     if client_message_id:
         idem_key = f"couple:msg:{current_user.id}:{client_message_id}"
@@ -408,9 +420,8 @@ async def _handle_incoming_message(
                         pass
                     return
         except Exception:
-            pass  # fail-open — allow duplicate processing if Redis is down
+            pass
 
-    # Persist
     try:
         new_msg = await create_couple_message(
             db=db,
@@ -437,7 +448,6 @@ async def _handle_incoming_message(
 
     serialized = serialize_message(new_msg)
 
-    # Echo to sender
     sender_event = {
         "type": "message",
         "id": new_msg.id,
@@ -457,7 +467,6 @@ async def _handle_incoming_message(
     except Exception:
         logger.exception("failed to echo message to sender")
 
-    # Relay to partner (cross-worker via Redis)
     partner_event = {k: v for k, v in sender_event.items() if k != "status"}
     partner_event["receiver_id"] = partner_id
     try:
@@ -465,10 +474,9 @@ async def _handle_incoming_message(
     except Exception:
         logger.exception("failed to relay message to partner")
 
-    # Delivery receipt (best-effort)
     try:
         await asyncio.to_thread(
-            mark_message_delivered, db, new_msg.id, partner_id
+            _mark_delivered_sync, new_msg.id, partner_id
         )
         await couple_manager.send_to_user(current_user.id, {
             "type": "message_receipt",
@@ -479,7 +487,6 @@ async def _handle_incoming_message(
     except Exception:
         pass
 
-    # AI mood detection
     if content:
         mood = await _predict_mood_async(content)
         if mood and mood in ALLOWED_MOODS:
@@ -494,7 +501,6 @@ async def _handle_incoming_message(
             except Exception:
                 pass
 
-    # Cache idempotency result
     if idem_key:
         try:
             await idempotency.store_result(idem_key, sender_event, ttl=300)
@@ -521,7 +527,7 @@ async def couple_realtime(
 
     try:
         # -------------------------------------------------
-        # 1. ACCEPT FIRST (so client gets proper WS close codes)
+        # 1. ACCEPT FIRST
         # -------------------------------------------------
         try:
             await websocket.accept()
@@ -585,7 +591,7 @@ async def couple_realtime(
         partner_id = partner.id
 
         # -------------------------------------------------
-        # 4. ACCESS GATE — the line that was crashing
+        # 4. ACCESS GATE
         # -------------------------------------------------
         try:
             can_chat_access = can_chat(db, current_user.id, partner_id)
@@ -748,7 +754,6 @@ async def couple_realtime(
 
                 event_type = payload.get("type")
 
-                # ----- PING -----
                 if event_type == "ping":
                     try:
                         await websocket.send_json({"type": "pong"})
@@ -756,7 +761,6 @@ async def couple_realtime(
                         pass
                     continue
 
-                # ----- TYPING -----
                 if event_type in ("typing", "typing_start", "typing_stop"):
                     is_typing = (
                         event_type == "typing_start"
@@ -772,7 +776,6 @@ async def couple_realtime(
                         pass
                     continue
 
-                # ----- MESSAGE READ -----
                 if event_type == "message_read":
                     message_id = payload.get("message_id")
                     if not message_id:
@@ -784,8 +787,7 @@ async def couple_realtime(
 
                     try:
                         await asyncio.to_thread(
-                            mark_message_seen,
-                            db,
+                            _mark_seen_sync,
                             message_id_int,
                             current_user.id,
                         )
@@ -802,7 +804,6 @@ async def couple_realtime(
                         pass
                     continue
 
-                # ----- MESSAGE -----
                 if event_type == "message":
                     await _handle_incoming_message(
                         websocket=websocket,
@@ -814,8 +815,6 @@ async def couple_realtime(
                     )
                     continue
 
-                # Unknown event type — ignore silently
-
         finally:
             heartbeat_task.cancel()
             try:
@@ -823,9 +822,6 @@ async def couple_realtime(
             except (asyncio.CancelledError, Exception):
                 pass
 
-    # -----------------------------------------------------
-    # EXCEPTIONS
-    # -----------------------------------------------------
     except WebSocketDisconnect:
         pass
     except Exception:
@@ -838,9 +834,6 @@ async def couple_realtime(
         except Exception:
             pass
 
-    # -----------------------------------------------------
-    # CLEANUP
-    # -----------------------------------------------------
     finally:
         if registered and current_user is not None:
             try:
@@ -887,7 +880,7 @@ async def couple_realtime(
 
 
 # =========================================================
-# SANITY CHECK (fails at import time if the fix regresses)
+# SANITY CHECK
 # =========================================================
 
 assert callable(can_chat), "access_control.can_chat must be imported"

@@ -1,67 +1,276 @@
+
+# =========================================================
+# USANEX — FIREBASE CLOUD MESSAGING SERVICE
 # backend/services/fcm_service.py
+# =========================================================
+
+import os
 import logging
-from typing import List
+from typing import Optional, List, Dict, Any
+
+import firebase_admin
 from firebase_admin import messaging
+from firebase_admin._messaging_utils import UnregisteredError
+
 from sqlalchemy.orm import Session
+
 from ..database.models import UserDeviceToken
+from ..database.database import SessionLocal
+
 
 logger = logging.getLogger(__name__)
 
-async def send_push_to_user(
+ANDROID_CHANNEL_ID = "usanex_default_v2"
+FCM_BATCH_SIZE = 500
+
+# Set these to your real, publicly accessible URLs.
+WEBPUSH_ICON = os.getenv("FCM_WEBPUSH_ICON")
+WEBPUSH_BADGE = os.getenv("FCM_WEBPUSH_BADGE")
+WEBPUSH_LINK = os.getenv("FCM_WEBPUSH_LINK")
+
+
+# =========================================================
+# CLEAN INVALID TOKENS
+# =========================================================
+
+def _cleanup_failed_tokens(
     db: Session,
-    user_id: int,
-    title: str,
-    body: str,
-    data: dict = None
+    tokens: List[str],
 ):
-    """
-    Ek user ke saare registered devices par push notification bhejta hai.
-    """
-    tokens = db.query(UserDeviceToken.fcm_token).filter(
-        UserDeviceToken.user_id == user_id
-    ).all()
-    
     if not tokens:
-        logger.info(f"No FCM tokens found for user {user_id}")
         return
 
-    token_list = [t[0] for t in tokens]
-    
-    # Har token ke liye alag message banayein
-    messages = [
-        messaging.Message(
-            notification=messaging.Notification(title=title, body=body),
-            data=data or {},
-            token=token
+    try:
+        removed = (
+            db.query(UserDeviceToken)
+            .filter(UserDeviceToken.fcm_token.in_(tokens))
+            .delete(synchronize_session=False)
         )
-        for token in token_list
-    ]
+
+        db.commit()
+
+        logger.info(
+            "[fcm] Removed %s invalid device tokens",
+            removed,
+        )
+
+    except Exception:
+        db.rollback()
+        logger.exception("[fcm] Token cleanup failed")
+
+
+# =========================================================
+# SEND PUSH NOTIFICATION
+# =========================================================
+
+async def send_push_to_user(
+    db: Optional[Session] = None,
+    user_id: Optional[int] = None,
+    title: str = "USANEX",
+    body: str = "",
+    data: Optional[Dict[str, Any]] = None,
+):
+    if user_id is None:
+        return {
+            "success": False,
+            "message": "Missing user_id",
+        }
+
+    if not firebase_admin._apps:
+        logger.error("[fcm] Firebase is not initialized")
+
+        return {
+            "success": False,
+            "message": "Firebase not initialized",
+        }
+
+    own_session = False
+
+    if db is None:
+        db = SessionLocal()
+        own_session = True
 
     try:
-        # send_each_async use karein (firebase-admin >= 6.9.0)
-        from firebase_admin import messaging
-        response = await messaging.send_each_async(messages)
-        
-        logger.info(f"FCM sent to {user_id}: {response.success_count} success, {response.failure_count} failure")
-        
-        # Failed tokens ko clean up karein
-        if response.failure_count > 0:
-            _cleanup_failed_tokens(db, token_list, response.responses)
-            
-    except Exception as e:
-        logger.error(f"FCM send error for user {user_id}: {e}")
+        token_rows = (
+            db.query(UserDeviceToken.fcm_token)
+            .filter(
+                UserDeviceToken.user_id == user_id,
+                UserDeviceToken.fcm_token.isnot(None),
+            )
+            .all()
+        )
 
-def _cleanup_failed_tokens(db: Session, tokens: List[str], responses):
-    """
-    Jo tokens invalid ho gaye hain (Unregistered), unhe DB se hata dein.
-    """
-    from firebase_admin import messaging
-    for token, resp in zip(tokens, responses):
-        if not resp.success:
-            # Unregistered token ko delete karein
-            if isinstance(resp.exception, messaging.UnregisteredError):
-                db.query(UserDeviceToken).filter(
-                    UserDeviceToken.fcm_token == token
-                ).delete()
-                logger.info(f"Removed unregistered FCM token: {token[:10]}...")
-    db.commit()
+        token_list = list(dict.fromkeys(
+            row[0] for row in token_rows if row[0]
+        ))
+
+        if not token_list:
+            logger.info(
+                "[fcm] No tokens registered for user=%s",
+                user_id,
+            )
+
+            return {
+                "success": False,
+                "message": "No registered device tokens",
+                "success_count": 0,
+                "failure_count": 0,
+                "removed_tokens": 0,
+            }
+
+        safe_data = {
+            str(key): str(value)
+            for key, value in (data or {}).items()
+            if value is not None
+        }
+
+        # Include title/body in data as a fallback for
+        # clients receiving data-only notification payloads.
+        safe_data.setdefault("title", title)
+        safe_data.setdefault("body", body)
+
+        messages = []
+
+        for token in token_list:
+            web_notification_args = {
+                "title": title,
+                "body": body,
+            }
+
+            if WEBPUSH_ICON:
+                web_notification_args["icon"] = WEBPUSH_ICON
+
+            if WEBPUSH_BADGE:
+                web_notification_args["badge"] = WEBPUSH_BADGE
+
+            webpush_options = {}
+
+            if WEBPUSH_LINK:
+                webpush_options["fcm_options"] = (
+                    messaging.WebpushFCMOptions(
+                        link=WEBPUSH_LINK
+                    )
+                )
+
+            message = messaging.Message(
+                notification=messaging.Notification(
+                    title=title,
+                    body=body,
+                ),
+
+                data=safe_data,
+
+                token=token,
+
+                android=messaging.AndroidConfig(
+                    priority="high",
+                    notification=messaging.AndroidNotification(
+                        channel_id=ANDROID_CHANNEL_ID,
+                        sound="default",
+                    ),
+                ),
+
+                apns=messaging.APNSConfig(
+                    headers={
+                        "apns-priority": "10",
+                    },
+                    payload=messaging.APNSPayload(
+                        aps=messaging.Aps(
+                            sound="default",
+                            badge=1,
+                        )
+                    ),
+                ),
+
+                webpush=messaging.WebpushConfig(
+                    headers={
+                        "Urgency": "high",
+                        "TTL": "86400",
+                    },
+                    notification=messaging.WebpushNotification(
+                        **web_notification_args
+                    ),
+                    **webpush_options,
+                ),
+            )
+
+            messages.append(message)
+
+        total_success = 0
+        total_failure = 0
+        invalid_tokens = []
+
+        for start in range(0, len(messages), FCM_BATCH_SIZE):
+            batch_messages = messages[
+                start:start + FCM_BATCH_SIZE
+            ]
+
+            batch_tokens = token_list[
+                start:start + FCM_BATCH_SIZE
+            ]
+
+            try:
+                response = await messaging.send_each_async(
+                    batch_messages
+                )
+
+                total_success += response.success_count
+                total_failure += response.failure_count
+
+                for token, result in zip(
+                    batch_tokens,
+                    response.responses,
+                ):
+                    if result.success:
+                        continue
+
+                    error = result.exception
+
+                    logger.warning(
+                        "[fcm] Send failed for user=%s: %r",
+                        user_id,
+                        error,
+                    )
+
+                    if isinstance(error, UnregisteredError):
+                        invalid_tokens.append(token)
+
+            except Exception:
+                total_failure += len(batch_messages)
+
+                logger.exception(
+                    "[fcm] Batch send failed for user=%s",
+                    user_id,
+                )
+
+        if invalid_tokens:
+            _cleanup_failed_tokens(db, invalid_tokens)
+
+        logger.info(
+            "[fcm] Final user=%s success=%s failure=%s removed=%s",
+            user_id,
+            total_success,
+            total_failure,
+            len(invalid_tokens),
+        )
+
+        return {
+            "success": total_success > 0,
+            "success_count": total_success,
+            "failure_count": total_failure,
+            "removed_tokens": len(invalid_tokens),
+        }
+
+    except Exception as error:
+        db.rollback()
+
+        logger.exception("[fcm] Notification service error")
+
+        return {
+            "success": False,
+            "message": str(error),
+        }
+
+    finally:
+        if own_session:
+            db.close()

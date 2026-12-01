@@ -1,20 +1,157 @@
 
-from sqlalchemy import inspect, text
+from sqlalchemy import (
+    inspect,
+    text,
+    Boolean,
+    Integer,
+)
 
 from .database import engine
 from . import models
 
 
-def run_migrations():
-    """
-    Add missing columns and safely enforce Reel Like uniqueness.
-    Never delete existing data automatically.
-    """
-    from sqlalchemy import text as _text
+# =========================================================
+# USANEX DATABASE MIGRATIONS
+# =========================================================
 
-    # Enable pgvector (idempotent)
+def get_zero_false_values(column):
+    """
+    Return database-compatible values based on actual
+    PostgreSQL column datatype.
+
+    INTEGER / BIGINT / SMALLINT -> 0
+    BOOLEAN                    -> FALSE
+    """
+
+    column_type = column["type"]
+    affinity = getattr(column_type, "_type_affinity", None)
+
+    if affinity is Boolean:
+        return {
+            "value": "FALSE",
+            "default": "FALSE",
+        }
+
+    if affinity is Integer:
+        return {
+            "value": "0",
+            "default": "0",
+        }
+
+    raise RuntimeError(
+        f"Unsupported datatype for boolean-like column: "
+        f"{column_type}. Manual migration required."
+    )
+
+
+def initialize_boolean_column(table_name, column_name):
+    """
+    Safely initialize a Boolean/Integer status column.
+
+    - Supports existing INTEGER and BOOLEAN columns.
+    - Does not convert existing column datatypes.
+    - Preserves existing non-NULL values.
+    - Initializes only NULL values.
+    """
+
+    inspector = inspect(engine)
+
+    if not inspector.has_table(table_name):
+        print(
+            f"[Usanex Migration] "
+            f"{table_name} table not found. Skipping."
+        )
+        return
+
+    columns = {
+        column["name"]: column
+        for column in inspector.get_columns(table_name)
+    }
+
+    if column_name not in columns:
+        print(
+            f"[Usanex Migration] "
+            f"{table_name}.{column_name} not found. Skipping."
+        )
+        return
+
+    values = get_zero_false_values(columns[column_name])
+
+    # Table and column names are internal constants supplied
+    # by the migration code, not user input.
+
     with engine.begin() as connection:
-        connection.execute(_text("CREATE EXTENSION IF NOT EXISTS vector"))
+
+        connection.execute(
+            text(
+                f'''
+                UPDATE "{table_name}"
+                SET "{column_name}" = {values["value"]}
+                WHERE "{column_name}" IS NULL
+                '''
+            )
+        )
+
+        connection.execute(
+            text(
+                f'''
+                ALTER TABLE "{table_name}"
+                ALTER COLUMN "{column_name}"
+                SET DEFAULT {values["default"]}
+                '''
+            )
+        )
+
+        connection.execute(
+            text(
+                f'''
+                ALTER TABLE "{table_name}"
+                ALTER COLUMN "{column_name}"
+                SET NOT NULL
+                '''
+            )
+        )
+
+    print(
+        f"[Usanex Migration] "
+        f"{table_name}.{column_name} initialized "
+        f"(datatype: {columns[column_name]['type']})."
+    )
+
+
+def run_migrations():
+
+    """
+    USANEX database migrations.
+
+    - Enable pgvector.
+    - Add missing model columns.
+    - Preserve existing data.
+    - Initialize safe defaults.
+    - Support INTEGER and BOOLEAN status columns.
+    - Ensure Reel Like uniqueness.
+    - Make connection_request_id nullable.
+    """
+
+    print("[Usanex Migration] Starting migrations...")
+
+    # -----------------------------------------------------
+    # 1. Enable pgvector extension
+    # -----------------------------------------------------
+
+    with engine.begin() as connection:
+
+        connection.execute(
+            text("CREATE EXTENSION IF NOT EXISTS vector")
+        )
+
+    print(
+        "[Usanex Migration] pgvector extension checked."
+    )
+
+    # -----------------------------------------------------
+    # 2. Add missing columns from SQLAlchemy models
+    # -----------------------------------------------------
 
     inspector = inspect(engine)
 
@@ -37,10 +174,10 @@ def run_migrations():
                 dialect=engine.dialect
             )
 
-            sql = f"""
+            sql = f'''
                 ALTER TABLE "{table_name}"
                 ADD COLUMN "{column.name}" {column_type}
-            """
+            '''
 
             print(
                 f"[Usanex Migration] Adding "
@@ -48,73 +185,35 @@ def run_migrations():
             )
 
             with engine.begin() as connection:
+
                 connection.execute(text(sql))
-    # Initialize Chat delivered status safely.
-    inspector = inspect(engine)
 
-    if inspector.has_table("chat_messages"):
-        chat_columns = {
-            column["name"]
-            for column in inspector.get_columns("chat_messages")
-        }
+    print(
+        "[Usanex Migration] Missing columns checked."
+    )
 
-        if "is_delivered" in chat_columns:
-            with engine.begin() as connection:
-                connection.execute(text("""
-                    UPDATE chat_messages
-                    SET is_delivered = 0
-                    WHERE is_delivered IS NULL
-                """))
+    # -----------------------------------------------------
+    # 3. Initialize Chat delivered status
+    # -----------------------------------------------------
 
-                connection.execute(text("""
-                    ALTER TABLE chat_messages
-                    ALTER COLUMN is_delivered SET DEFAULT 0
-                """))
+    initialize_boolean_column(
+        table_name="chat_messages",
+        column_name="is_delivered",
+    )
 
-                connection.execute(text("""
-                    ALTER TABLE chat_messages
-                    ALTER COLUMN is_delivered SET NOT NULL
-                """))
+    # -----------------------------------------------------
+    # 4. Initialize Reel download preference
+    # -----------------------------------------------------
 
-            print(
-                "[Usanex Migration] Chat delivered "
-                "status initialized."
-            )
-    
-    # Initialize per-Reel download preference safely.
-    inspector = inspect(engine)
+    initialize_boolean_column(
+        table_name="reels",
+        column_name="disable_download",
+    )
 
-    if inspector.has_table("reels"):
-        reel_columns = {
-            column["name"]
-            for column in inspector.get_columns("reels")
-        }
+    # -----------------------------------------------------
+    # 5. Initialize Reel likes_count
+    # -----------------------------------------------------
 
-        if "disable_download" in reel_columns:
-            with engine.begin() as connection:
-                connection.execute(text("""
-                    UPDATE reels
-                    SET disable_download = FALSE
-                    WHERE disable_download IS NULL
-                """))
-
-                connection.execute(text("""
-                    ALTER TABLE reels
-                    ALTER COLUMN disable_download SET DEFAULT FALSE
-                """))
-
-                connection.execute(text("""
-                    ALTER TABLE reels
-                    ALTER COLUMN disable_download SET NOT NULL
-                """))
-
-            print(
-                "[Usanex Migration] Reel download "
-                "preferences initialized."
-            )
-            
-
-    # Initialize Reel likes_count safely.
     inspector = inspect(engine)
 
     if inspector.has_table("reels"):
@@ -136,15 +235,25 @@ def run_migrations():
 
                 connection.execute(text("""
                     ALTER TABLE reels
-                    ALTER COLUMN likes_count SET DEFAULT 0
+                    ALTER COLUMN likes_count
+                    SET DEFAULT 0
                 """))
 
                 connection.execute(text("""
                     ALTER TABLE reels
-                    ALTER COLUMN likes_count SET NOT NULL
+                    ALTER COLUMN likes_count
+                    SET NOT NULL
                 """))
 
-    # Ensure unique Like per user and Reel.
+            print(
+                "[Usanex Migration] "
+                "Reel likes_count initialized."
+            )
+
+    # -----------------------------------------------------
+    # 6. Ensure unique Like per user and Reel
+    # -----------------------------------------------------
+
     inspector = inspect(engine)
 
     if inspector.has_table("reel_likes"):
@@ -154,7 +263,10 @@ def run_migrations():
             for column in inspector.get_columns("reel_likes")
         }
 
-        required_columns = {"user_id", "reel_id"}
+        required_columns = {
+            "user_id",
+            "reel_id",
+        }
 
         if required_columns.issubset(like_columns):
 
@@ -170,7 +282,8 @@ def run_migrations():
 
             named = next(
                 (
-                    item for item in constraints
+                    item
+                    for item in constraints
                     if item.get("name")
                     == "uq_reel_like_user_reel"
                 ),
@@ -180,6 +293,7 @@ def run_migrations():
             if named and set(
                 named.get("column_names") or []
             ) != required_columns:
+
                 raise RuntimeError(
                     "Existing Reel Like constraint has "
                     "unexpected columns. Manual review required."
@@ -190,7 +304,10 @@ def run_migrations():
                 with engine.begin() as connection:
 
                     duplicate = connection.execute(text("""
-                        SELECT user_id, reel_id, COUNT(*) AS row_count
+                        SELECT
+                            user_id,
+                            reel_id,
+                            COUNT(*) AS row_count
                         FROM reel_likes
                         GROUP BY user_id, reel_id
                         HAVING COUNT(*) > 1
@@ -198,6 +315,7 @@ def run_migrations():
                     """)).first()
 
                     if duplicate:
+
                         raise RuntimeError(
                             "Duplicate Reel Likes found: "
                             f"user_id={duplicate[0]}, "
@@ -212,6 +330,7 @@ def run_migrations():
                             ALTER TABLE reel_likes
                             ADD CONSTRAINT uq_reel_like_user_reel
                             UNIQUE (user_id, reel_id);
+
                         EXCEPTION
                             WHEN duplicate_object THEN
                                 NULL;
@@ -220,11 +339,12 @@ def run_migrations():
                     """))
 
                 print(
-                    "[Usanex Migration] Unique Reel Like "
-                    "constraint ensured."
+                    "[Usanex Migration] "
+                    "Unique Reel Like constraint ensured."
                 )
 
-            # Ensure lookup indexes.
+            # Lookup indexes
+
             with engine.begin() as connection:
 
                 connection.execute(text("""
@@ -239,4 +359,73 @@ def run_migrations():
                     ON reel_likes (user_id, created_at)
                 """))
 
-    print("[Usanex Migration] Completed successfully.")
+            print(
+                "[Usanex Migration] "
+                "Reel Like indexes checked."
+            )
+
+    # -----------------------------------------------------
+    # 7. Make connection_request_id nullable
+    # -----------------------------------------------------
+
+    inspector = inspect(engine)
+
+    if inspector.has_table("connection_notifications"):
+
+        notification_columns = {
+            column["name"]: column
+            for column in inspector.get_columns(
+                "connection_notifications"
+            )
+        }
+
+        if "connection_request_id" in notification_columns:
+
+            is_nullable = notification_columns[
+                "connection_request_id"
+            ]["nullable"]
+
+            if not is_nullable:
+
+                with engine.begin() as connection:
+
+                    connection.execute(text("""
+                        ALTER TABLE connection_notifications
+                        ALTER COLUMN connection_request_id
+                        DROP NOT NULL
+                    """))
+
+                print(
+                    "[Usanex Migration] "
+                    "connection_notifications."
+                    "connection_request_id -> nullable."
+                )
+
+            else:
+
+                print(
+                    "[Usanex Migration] "
+                    "connection_request_id already nullable."
+                )
+
+        else:
+
+            print(
+                "[Usanex Migration] "
+                "connection_request_id column not found."
+            )
+
+    else:
+
+        print(
+            "[Usanex Migration] "
+            "connection_notifications table not found."
+        )
+
+    # -----------------------------------------------------
+    # 8. Migration completed
+    # -----------------------------------------------------
+
+    print(
+        "[Usanex Migration] Completed successfully."
+    )

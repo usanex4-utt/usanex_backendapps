@@ -402,9 +402,7 @@ class ConnectionVerification(Base):
     )
 
 
-# =========================================================
-# CONNECTION NOTIFICATION
-# =========================================================
+
 
 # =========================================================
 # CONNECTION NOTIFICATION
@@ -427,7 +425,8 @@ class ConnectionNotification(Base):
         nullable=False,
     )
 
-    # NULL allowed for follow notifications
+    # ✅ nullable=True — kyunki "follow" notifications ke liye
+    # connection_request_id ki zaroorat nahi hoti
     connection_request_id = Column(
         Integer,
         index=True,
@@ -464,60 +463,13 @@ class ConnectionNotification(Base):
         default=utcnow,
     )
 
-    
-    __tablename__ = "connection_notifications"
-
-    id = Column(Integer, primary_key=True, index=True)
-
-    receiver_id = Column(
-        Integer,
-        index=True,
-        nullable=False,
+    __table_args__ = (
+        Index(
+            "ix_conn_notif_receiver_created",
+            "receiver_id",
+            "created_at",
+        ),
     )
-
-    sender_id = Column(
-        Integer,
-        index=True,
-        nullable=False,
-    )
-
-    connection_request_id = Column(
-        Integer,
-        index=True,
-        nullable=False,
-    )
-
-    verification_id = Column(
-        Integer,
-        index=True,
-        nullable=True,
-    )
-
-    notification_type = Column(
-        String(50),
-        index=True,
-        nullable=False,
-    )
-
-    encrypted_code = Column(
-        String(500),
-        nullable=True,
-    )
-
-    is_read = Column(
-        Integer,
-        default=0,
-        nullable=False,
-    )
-
-    created_at = Column(
-        DateTime,
-        index=True,
-        nullable=False,
-        default=utcnow,
-    )
-
-
 # =========================================================
 # USER CONNECTION
 # =========================================================

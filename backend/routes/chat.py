@@ -1,14 +1,16 @@
+
 # ========================================================
-# UTANEXA — CHAT ROUTES
+# UTANEXA — CHAT ROUTES (FIXED)
 # File: backend/routes/chat.py
 # ========================================================
 
-import asyncio                                      # FIX: for WS presence heartbeat
-from datetime import datetime, timezone
-from pathlib import Path
-import uuid
+import asyncio
 import logging
 import mimetypes
+import uuid
+
+from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import (
     APIRouter,
@@ -22,20 +24,42 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from ..database.database import SessionLocal
-from ..database.models import User, UserSession, UserConnection, ChatMessage
-from ..services.redis import session_service, presence_service, message_cache, idempotency
+from ..database.models import (
+    User,
+    UserSession,
+    UserConnection,
+    ChatMessage,
+)
+
+from ..services.redis import (
+    session_service,
+    presence_service,
+    message_cache,
+    idempotency,
+)
+
 from ..websocket.chat_manager import chat_manager
-from ..services.supabase_storage import upload_chat_media
-from ..services.supabase_storage import get_chat_media_signed_url
-from ..services.supabase_storage import delete_chat_media
+
+from ..services.supabase_storage import (
+    upload_chat_media,
+    get_chat_media_signed_url,
+    delete_chat_media,
+)
 
 
 router = APIRouter(prefix="/api/chat", tags=["Chat"])
+
 SESSION_COOKIE_NAME = "usanex_session"
+
+
+# ========================================================
+# FILE LIMITS
+# ========================================================
 
 MAX_SIZES = {
     "image": 25 * 1024 * 1024,
@@ -45,22 +69,39 @@ MAX_SIZES = {
 }
 
 ALLOWED_EXTENSIONS = {
-    ".jpg": "image", ".jpeg": "image", ".png": "image",
-    ".webp": "image", ".gif": "image",
-    ".mp4": "video", ".mov": "video", ".webm": "video",
-    ".mp3": "audio", ".wav": "audio", ".ogg": "audio",
-    ".m4a": "audio", ".aac": "audio", ".opus": "audio",
-    ".pdf": "document", ".txt": "document", ".csv": "document",
-    ".docx": "document", ".xlsx": "document", ".pptx": "document",
+    ".jpg": "image",
+    ".jpeg": "image",
+    ".png": "image",
+    ".webp": "image",
+    ".gif": "image",
+
+    ".mp4": "video",
+    ".mov": "video",
+    ".webm": "video",
+
+    ".mp3": "audio",
+    ".wav": "audio",
+    ".ogg": "audio",
+    ".m4a": "audio",
+    ".aac": "audio",
+    ".opus": "audio",
+
+    ".pdf": "document",
+    ".txt": "document",
+    ".csv": "document",
+    ".docx": "document",
+    ".xlsx": "document",
+    ".pptx": "document",
 }
 
 
-# =========================================================
+# ========================================================
 # DATABASE / TIME
-# =========================================================
+# ========================================================
 
 def get_db():
     db = SessionLocal()
+
     try:
         yield db
     finally:
@@ -71,98 +112,182 @@ def utc_now():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-# =========================================================
-# AUTHENTICATION (Redis-first)
-# =========================================================
+# ========================================================
+# AUTHENTICATION
+# ========================================================
 
 async def get_current_user(request: Request, db: Session):
+
     session_token = request.cookies.get(SESSION_COOKIE_NAME)
+
     if not session_token:
         authorization = request.headers.get("authorization", "")
+
         if authorization.lower().startswith("bearer "):
             session_token = authorization[7:].strip()
-    if not session_token:
-        raise HTTPException(status_code=401, detail="Not authenticated.")
 
-    # 1) Redis cache
+    if not session_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Not authenticated.",
+        )
+
+    # Redis-first authentication
     cached = await session_service.get_session(session_token)
+
     if cached:
-        user = db.query(User).filter(User.id == cached.get("user_id")).first()
+
+        user = (
+            db.query(User)
+            .filter(User.id == cached.get("user_id"))
+            .first()
+        )
+
         if user is None:
-            await session_service.delete_session(session_token, cached.get("user_id"))
-            raise HTTPException(status_code=401, detail="User account not found.")
+            await session_service.delete_session(
+                session_token,
+                cached.get("user_id"),
+            )
+
+            raise HTTPException(
+                status_code=401,
+                detail="User account not found.",
+            )
+
         if not getattr(user, "is_active", True):
-            raise HTTPException(status_code=403, detail="This account is inactive.")
+            raise HTTPException(
+                status_code=403,
+                detail="This account is inactive.",
+            )
+
         return user
 
-    # 2) DB fallback
+    # Database fallback
     session = (
         db.query(UserSession)
         .filter(UserSession.session_token == session_token)
         .first()
     )
+
     if session is None or not session.is_active:
-        raise HTTPException(status_code=401, detail="Invalid or inactive session.")
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or inactive session.",
+        )
 
     if session.expires_at is None:
+
         session.is_active = False
         db.commit()
-        raise HTTPException(status_code=401, detail="Invalid session expiry.")
+
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid session expiry.",
+        )
 
     expires_at = session.expires_at
+
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
 
     if datetime.now(timezone.utc) >= expires_at:
-        session.is_active = False
-        db.commit()
-        await session_service.delete_session(session_token, session.user_id)
-        raise HTTPException(status_code=401, detail="Session expired. Please log in again.")
 
-    user = db.query(User).filter(User.id == session.user_id).first()
-    if user is None:
         session.is_active = False
         db.commit()
-        raise HTTPException(status_code=401, detail="User account not found.")
+
+        await session_service.delete_session(
+            session_token,
+            session.user_id,
+        )
+
+        raise HTTPException(
+            status_code=401,
+            detail="Session expired. Please log in again.",
+        )
+
+    user = (
+        db.query(User)
+        .filter(User.id == session.user_id)
+        .first()
+    )
+
+    if user is None:
+
+        session.is_active = False
+        db.commit()
+
+        raise HTTPException(
+            status_code=401,
+            detail="User account not found.",
+        )
 
     if not getattr(user, "is_active", True):
-        raise HTTPException(status_code=403, detail="This account is inactive.")
+        raise HTTPException(
+            status_code=403,
+            detail="This account is inactive.",
+        )
 
-    # Refresh cache
-    await session_service.cache_session(session_token, user.id, expires_at)
+    await session_service.cache_session(
+        session_token,
+        user.id,
+        expires_at,
+    )
 
     session.last_used_at = utc_now()
     db.commit()
+
     return user
 
 
-# =========================================================
+# ========================================================
 # USER / CONNECTION HELPERS
-# =========================================================
+# ========================================================
 
 def find_user(db: Session, identifier: str):
+
     identifier = (identifier or "").strip()
+
     if not identifier:
         return None
-    user = db.query(User).filter(User.user_id == identifier).first()
+
+    user = (
+        db.query(User)
+        .filter(User.user_id == identifier)
+        .first()
+    )
+
     if user:
         return user
+
     if identifier.isdigit():
-        return db.query(User).filter(User.id == int(identifier)).first()
+
+        return (
+            db.query(User)
+            .filter(User.id == int(identifier))
+            .first()
+        )
+
     return None
 
 
-def require_connected(db: Session, user_a_id: int, user_b_id: int):
+def require_connected(
+    db: Session,
+    user_a_id: int,
+    user_b_id: int,
+):
+
     if user_a_id == user_b_id:
         raise HTTPException(
             status_code=400,
-            detail="You cannot chat with yourself."
+            detail="You cannot chat with yourself.",
         )
 
     connection = (
         db.query(UserConnection)
         .filter(
-            UserConnection.status.in_(("connected", "accepted")),
+            UserConnection.status.in_(
+                ("connected", "accepted")
+            ),
             or_(
                 and_(
                     UserConnection.user_one_id == user_a_id,
@@ -180,13 +305,17 @@ def require_connected(db: Session, user_a_id: int, user_b_id: int):
     if connection is None:
         raise HTTPException(
             status_code=403,
-            detail="You can only chat after your connection request is accepted.",
+            detail=(
+                "You can only chat after your connection "
+                "request is accepted."
+            ),
         )
 
     return connection
 
 
 def serialize_user(user):
+
     return {
         "id": user.id,
         "user_id": user.user_id,
@@ -196,171 +325,260 @@ def serialize_user(user):
     }
 
 
+# ========================================================
+# MEDIA URL HELPER
+# ========================================================
+
 def safe_chat_media_url(media_path):
+
     if not media_path:
         return None
 
     try:
         return get_chat_media_signed_url(media_path)
+
     except Exception:
+
         logging.exception(
             "Chat media URL unavailable: %s",
-            media_path
+            media_path,
         )
+
         return None
 
 
-def serialize_message(message):
+# ========================================================
+# MESSAGE SERIALIZATION
+# IMPORTANT FIX: Only ONE return statement.
+# ========================================================
+
+def serialize_message(msg: ChatMessage) -> dict:
+
     return {
-        "id": message.id,
-        "sender_id": message.sender_id,
-        "receiver_id": message.receiver_id,
-        "content": message.content,
-        "message": message.content,
-        "media_url": safe_chat_media_url(message.media_url),
-        "media_type": message.media_type,
-        "reply_to_message_id": message.reply_to_message_id,
-        "read": bool(message.is_read),
-        "is_read": bool(message.is_read),
-        "is_deleted": bool(message.is_deleted),
-        "is_delivered": bool(message.is_delivered),
-        "created_at": message.created_at.isoformat() if message.created_at else None,
+        "id": msg.id,
+
+        "sender_id": msg.sender_id,
+        "receiver_id": msg.receiver_id,
+
+        # Support both frontend property names
+        "content": msg.content,
+        "message": msg.content,
+
+        # Return signed Supabase URL
+        "media_url": safe_chat_media_url(msg.media_url),
+        "media_type": msg.media_type,
+
+        "reply_to_message_id": msg.reply_to_message_id,
+
+        "is_read": bool(msg.is_read),
+        "read": bool(msg.is_read),
+
+        "is_delivered": bool(msg.is_delivered),
+        "is_deleted": bool(msg.is_deleted),
+
+        "created_at": (
+            msg.created_at.isoformat()
+            if msg.created_at else None
+        ),
+
+        "updated_at": (
+            msg.updated_at.isoformat()
+            if msg.updated_at else None
+        ),
     }
 
 
-# =========================================================
-# UPLOAD VALIDATION
-# =========================================================
+# ========================================================
+# MEDIA VALIDATION
+# ========================================================
 
 def detect_media_type(extension: str, data: bytes):
+
     if not data:
         return None
 
-    if extension in {".jpg", ".jpeg"} and data.startswith(b"\xff\xd8\xff"):
-        return "image"
-    if extension == ".png" and data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image"
-    if extension == ".gif" and data.startswith((b"GIF87a", b"GIF89a")):
-        return "image"
-    if extension == ".webp" and len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image"
+    # Images
+    if extension in {".jpg", ".jpeg"}:
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image"
 
-    if extension in {".mp4", ".mov"} and len(data) >= 12 and data[4:8] == b"ftyp":
-        return "video"
-    if extension == ".webm" and data.startswith(b"\x1a\x45\xdf\xa3"):
-        return "video"
+    if extension == ".png":
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image"
 
-    if extension == ".wav" and len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
-        return "audio"
-    if extension in {".ogg", ".opus"} and data.startswith(b"OggS"):
-        return "audio"
-    if extension == ".mp3" and (
-        data.startswith(b"ID3")
-        or (len(data) > 1 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0)
-    ):
-        return "audio"
-    if extension == ".m4a" and len(data) >= 8 and data[4:8] == b"ftyp":
-        return "audio"
-    if extension == ".aac" and len(data) > 1 and data[0] == 0xFF and (data[1] & 0xF6) == 0xF0:
-        return "audio"
+    if extension == ".gif":
+        if data.startswith((b"GIF87a", b"GIF89a")):
+            return "image"
 
-    if extension == ".pdf" and data.startswith(b"%PDF-"):
-        return "document"
-    if extension in {".txt", ".csv"} and b"\x00" not in data[:4096]:
-        return "document"
-    if extension in {".docx", ".xlsx", ".pptx"} and data.startswith(b"PK\x03\x04"):
-        return "document"
+    if extension == ".webp":
+        if (
+            len(data) >= 12
+            and data[:4] == b"RIFF"
+            and data[8:12] == b"WEBP"
+        ):
+            return "image"
+
+    # Videos
+    if extension in {".mp4", ".mov"}:
+        if len(data) >= 12 and data[4:8] == b"ftyp":
+            return "video"
+
+    if extension == ".webm":
+        if data.startswith(b"\x1a\x45\xdf\xa3"):
+            return "video"
+
+    # Audio
+    if extension == ".wav":
+        if (
+            len(data) >= 12
+            and data[:4] == b"RIFF"
+            and data[8:12] == b"WAVE"
+        ):
+            return "audio"
+
+    if extension in {".ogg", ".opus"}:
+        if data.startswith(b"OggS"):
+            return "audio"
+
+    if extension == ".mp3":
+        if (
+            data.startswith(b"ID3")
+            or (
+                len(data) > 1
+                and data[0] == 0xFF
+                and (data[1] & 0xE0) == 0xE0
+            )
+        ):
+            return "audio"
+
+    if extension == ".m4a":
+        if len(data) >= 8 and data[4:8] == b"ftyp":
+            return "audio"
+
+    if extension == ".aac":
+        if (
+            len(data) > 1
+            and data[0] == 0xFF
+            and (data[1] & 0xF6) == 0xF0
+        ):
+            return "audio"
+
+    # Documents
+    if extension == ".pdf":
+        if data.startswith(b"%PDF-"):
+            return "document"
+
+    if extension in {".txt", ".csv"}:
+        if b"\x00" not in data[:4096]:
+            return "document"
+
+    if extension in {".docx", ".xlsx", ".pptx"}:
+        if data.startswith(b"PK\x03\x04"):
+            return "document"
 
     return None
 
 
-async def save_upload(file: UploadFile):
-    original_name = (file.filename or "").replace("\\", "/").split("/")[-1]
+# ========================================================
+# SUPABASE CHAT UPLOAD
+# ========================================================
+
+async def save_chat_upload(
+    file: UploadFile,
+    sender_id: int,
+):
+
+    original_name = (
+        (file.filename or "")
+        .replace("\\", "/")
+        .split("/")[-1]
+    )
+
     extension = Path(original_name).suffix.lower()
+
     expected_type = ALLOWED_EXTENSIONS.get(extension)
 
     if expected_type is None:
         raise HTTPException(
             status_code=400,
-            detail="Unsupported file type. Allowed: images, videos, audio, PDF, TXT, CSV, DOCX, XLSX and PPTX.",
+            detail="Unsupported file type.",
         )
 
     max_size = MAX_SIZES[expected_type]
+
     file_bytes = await file.read(max_size + 1)
+
+    if not file_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail="File is empty.",
+        )
 
     if len(file_bytes) > max_size:
         raise HTTPException(
             status_code=413,
-            detail=f"File is too large. Maximum {expected_type} size is {max_size // (1024 * 1024)} MB.",
+            detail=(
+                f"File size limit exceeded. "
+                f"Maximum {max_size // (1024 * 1024)} MB."
+            ),
         )
 
-    if detect_media_type(extension, file_bytes) != expected_type:
+    detected_type = detect_media_type(
+        extension,
+        file_bytes,
+    )
+
+    if detected_type != expected_type:
         raise HTTPException(
             status_code=400,
-            detail="File content does not match the allowed file type.",
+            detail="Invalid file content.",
         )
 
-    upload_dir = (
-         Path(__file__).resolve().parents[1]
-        / "static" / "uploads" / "chat"
-    )
-    upload_dir.mkdir(parents=True, exist_ok=True)
-
     filename = f"{uuid.uuid4().hex}{extension}"
-    file_path = upload_dir / filename
 
-    try:
-        with file_path.open("xb") as output:
-            output.write(file_bytes)
-    except OSError:
-        raise HTTPException(status_code=500, detail="Could not save uploaded file.")
-
-    return f"/static/uploads/chat/{filename}", expected_type
-
-
-async def save_chat_upload(file: UploadFile, sender_id: int):
-    original_name = (file.filename or "").replace("\\", "/").split("/")[-1]
-    extension = Path(original_name).suffix.lower()
-    expected_type = ALLOWED_EXTENSIONS.get(extension)
-
-    if expected_type is None:
-        raise HTTPException(status_code=400, detail="Unsupported file type.")
-
-    max_size = min(MAX_SIZES[expected_type], 50 * 1024 * 1024)
-    file_bytes = await file.read(max_size + 1)
-
-    if not file_bytes:
-        raise HTTPException(status_code=400, detail="File is empty.")
-
-    if len(file_bytes) > max_size:
-        raise HTTPException(status_code=413, detail="File size limit exceeded.")
-
-    if detect_media_type(extension, file_bytes) != expected_type:
-        raise HTTPException(status_code=400, detail="Invalid file content.")
-
-    filename = f"{uuid.uuid4().hex}{extension}"
     storage_path = f"chats/{sender_id}/{filename}"
-    content_type = mimetypes.guess_type(original_name)[0] or "application/octet-stream"
+
+    content_type = (
+        mimetypes.guess_type(original_name)[0]
+        or "application/octet-stream"
+    )
 
     try:
-        upload_chat_media(file_bytes, storage_path, content_type)
+
+        upload_chat_media(
+            file_bytes,
+            storage_path,
+            content_type,
+        )
+
     except Exception:
-        logging.exception("Normal Chat media upload failed")
-        raise HTTPException(status_code=500, detail="Could not upload chat media.")
+
+        logging.exception(
+            "Normal Chat media upload failed"
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Could not upload chat media.",
+        )
 
     return storage_path, expected_type
 
 
-# =========================================================
-# FCM PUSH HELPER (optional — no-op if not configured)
-# =========================================================
+# ========================================================
+# FCM PUSH NOTIFICATION
+# ========================================================
 
-async def _push_if_offline(db, receiver, sender, content, media_type):
-    """
-    FCM: send a push notification only if the receiver is offline.
-    Silently no-ops if fcm_service isn't installed yet.
-    """
+async def _push_if_offline(
+    db,
+    receiver,
+    sender,
+    content,
+    media_type,
+):
+
     try:
+
         if await presence_service.is_online(receiver.id):
             return
 
@@ -368,8 +586,10 @@ async def _push_if_offline(db, receiver, sender, content, media_type):
 
         if content:
             body = content[:100]
+
         elif media_type:
             body = f"Sent a {media_type}"
+
         else:
             body = "New message"
 
@@ -384,18 +604,21 @@ async def _push_if_offline(db, receiver, sender, content, media_type):
                 "sender_user_id": str(sender.user_id),
             },
         )
+
     except ImportError:
-        pass  # FCM service not yet created
+        pass
+
     except Exception:
         logging.exception("FCM push failed (chat)")
 
 
-# =========================================================
+# ========================================================
 # HEALTH
-# =========================================================
+# ========================================================
 
 @router.get("/health/status")
 def chat_health():
+
     return {
         "success": True,
         "app": "UtaNexa",
@@ -404,9 +627,9 @@ def chat_health():
     }
 
 
-# =========================================================
-# GET CHAT HISTORY (cache-first)
-# =========================================================
+# ========================================================
+# GET CHAT HISTORY
+# ========================================================
 
 @router.get("/{user_id}")
 async def get_chat(
@@ -416,21 +639,37 @@ async def get_chat(
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ):
+
     current_user = await get_current_user(request, db)
+
     chat_user = find_user(db, user_id)
 
     if chat_user is None or not chat_user.is_active:
-        raise HTTPException(status_code=404, detail="Chat user not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Chat user not found.",
+        )
 
-    require_connected(db, current_user.id, chat_user.id)
+    require_connected(
+        db,
+        current_user.id,
+        chat_user.id,
+    )
 
-     # Cache path (only recent page)
+    # ----------------------------------------------------
+    # REDIS CACHE
+    # ----------------------------------------------------
+
     if offset == 0 and limit <= 50:
+
         cached = await message_cache.get_recent_chat(
-            current_user.id, chat_user.id, limit
+            current_user.id,
+            chat_user.id,
+            limit,
         )
 
         if cached is not None:
+
             unread = (
                 db.query(ChatMessage)
                 .filter(
@@ -443,28 +682,44 @@ async def get_chat(
             )
 
             if unread:
+
                 for message in unread:
                     message.is_read = 1
+
                 db.commit()
 
                 await message_cache.invalidate_chat(
-                    current_user.id, chat_user.id
+                    current_user.id,
+                    chat_user.id,
                 )
 
-            # FIX: clear the per-conversation unread counter
-            await message_cache.clear_unread(current_user.id, chat_user.id)
+            await message_cache.clear_unread(
+                current_user.id,
+                chat_user.id,
+            )
 
-            cached_messages = list(reversed(cached[:limit]))
+            cached_messages = list(
+                reversed(cached[:limit])
+            )
+
+            # Convert cached storage paths to signed URLs.
             for message in cached_messages:
+
                 media_path = message.get("media_url")
-                if media_path:
-                    message["media_url"] = get_chat_media_signed_url(media_path)
 
+                if media_path:
+                    message["media_url"] = safe_chat_media_url(
+                        media_path
+                    )
+
+            # Ensure read status is correct in returned messages.
             for message in cached_messages:
+
                 if (
                     message.get("sender_id") == chat_user.id
                     and message.get("receiver_id") == current_user.id
                 ):
+
                     message["is_read"] = True
                     message["read"] = True
 
@@ -475,6 +730,10 @@ async def get_chat(
                 "messages": cached_messages,
                 "cached": True,
             }
+
+    # ----------------------------------------------------
+    # DATABASE HISTORY
+    # ----------------------------------------------------
 
     messages = (
         db.query(ChatMessage)
@@ -491,12 +750,16 @@ async def get_chat(
                 ),
             ),
         )
-        .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+        .order_by(
+            ChatMessage.created_at.asc(),
+            ChatMessage.id.asc(),
+        )
         .offset(offset)
         .limit(limit)
         .all()
     )
 
+    # Mark received messages as read.
     unread = (
         db.query(ChatMessage)
         .filter(
@@ -507,27 +770,38 @@ async def get_chat(
         )
         .all()
     )
+
     for message in unread:
         message.is_read = 1
+
     if unread:
         db.commit()
 
-    # FIX: clear the per-conversation unread counter
-    await message_cache.clear_unread(current_user.id, chat_user.id)
+        await message_cache.invalidate_chat(
+            current_user.id,
+            chat_user.id,
+        )
+
+    await message_cache.clear_unread(
+        current_user.id,
+        chat_user.id,
+    )
 
     return {
         "success": True,
         "current_user": serialize_user(current_user),
         "user": serialize_user(chat_user),
-        "messages": [serialize_message(message) for message in messages],
+        "messages": [
+            serialize_message(message)
+            for message in messages
+        ],
         "cached": False,
     }
 
 
-# =========================================================
-# SEND MESSAGE / MEDIA (idempotent + cache write-through)
-# =========================================================
-
+# ========================================================
+# SEND MESSAGE / MEDIA
+# ========================================================
 
 @router.post("/send")
 async def send_message(
@@ -539,307 +813,598 @@ async def send_message(
     reply_to_message_id: int | None = Form(default=None),
     db: Session = Depends(get_db),
 ):
+
     current_user = await get_current_user(request, db)
+
     receiver = find_user(db, receiver_id)
 
-    if receiver is None or not receiver.is_active:
+    if receiver is None or not getattr(
+        receiver,
+        "is_active",
+        True,
+    ):
         raise HTTPException(
             status_code=404,
-            detail="Receiver not found."
+            detail="Receiver not found.",
         )
 
-    require_connected(db, current_user.id, receiver.id)
-
-    # Validate reply belongs to this private chat
-    if reply_to_message_id is not None:
-        reply_message = db.query(ChatMessage).filter(
-            ChatMessage.id == reply_to_message_id,
-            ChatMessage.is_deleted == 0,
-            or_(
-                and_(
-                    ChatMessage.sender_id == current_user.id,
-                    ChatMessage.receiver_id == receiver.id,
-                ),
-                and_(
-                    ChatMessage.sender_id == receiver.id,
-                    ChatMessage.receiver_id == current_user.id,
-                ),
-            ),
-        ).first()
-
-        if reply_message is None:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid reply message."
-            )
+    require_connected(
+        db,
+        current_user.id,
+        receiver.id,
+    )
 
     clean_content = (content or "").strip()
+
+    client_message_id = (
+        client_message_id or ""
+    ).strip()
 
     if len(clean_content) > 10000:
         raise HTTPException(
             status_code=400,
-            detail="Message is too long (maximum 10,000 characters)."
+            detail="Message is too long (maximum 10,000 characters).",
         )
 
-    # Idempotency guard
+    # ----------------------------------------------------
+    # REPLY VALIDATION
+    # ----------------------------------------------------
+
+    if reply_to_message_id is not None:
+
+        reply_message = (
+            db.query(ChatMessage)
+            .filter(
+                ChatMessage.id == reply_to_message_id,
+                ChatMessage.is_deleted == 0,
+                or_(
+                    and_(
+                        ChatMessage.sender_id == current_user.id,
+                        ChatMessage.receiver_id == receiver.id,
+                    ),
+                    and_(
+                        ChatMessage.sender_id == receiver.id,
+                        ChatMessage.receiver_id == current_user.id,
+                    ),
+                ),
+            )
+            .first()
+        )
+
+        if reply_message is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid reply message.",
+            )
+
+    # ----------------------------------------------------
+    # IDEMPOTENCY
+    # ----------------------------------------------------
+
     idem_key = None
+    lock_acquired = False
+    idem_result_stored = False
 
     if client_message_id:
-        idem_key = f"chat:{current_user.id}:{client_message_id}"
 
-        if not await idempotency.acquire(idem_key):
-            cached = await idempotency.get_result(idem_key)
+        idem_key = (
+            f"chat:{current_user.id}:"
+            f"{receiver.id}:{client_message_id}"
+        )
 
-            if cached:
-                cached_message = cached.get("message", {})
+        lock_acquired = await idempotency.acquire(
+            idem_key
+        )
+
+        if not lock_acquired:
+
+            cached_result = await idempotency.get_result(
+                idem_key
+            )
+
+            if cached_result:
+
+                cached_message = (
+                    cached_result.get("message") or {}
+                )
+
                 cached_id = cached_message.get("id")
 
                 if cached_id:
-                    existing_message = db.query(ChatMessage).filter(
-                        ChatMessage.id == cached_id,
-                        ChatMessage.sender_id == current_user.id,
-                        ChatMessage.receiver_id == receiver.id,
-                    ).first()
 
-                    if existing_message:
+                    existing_message = (
+                        db.query(ChatMessage)
+                        .filter(
+                            ChatMessage.id == cached_id,
+                            ChatMessage.sender_id == current_user.id,
+                            ChatMessage.receiver_id == receiver.id,
+                        )
+                        .first()
+                    )
+
+                    if existing_message is not None:
+
                         return {
                             "success": True,
-                            "message": serialize_message(existing_message),
+                            "message": serialize_message(
+                                existing_message
+                            ),
+                            "duplicate": True,
                         }
 
             raise HTTPException(
                 status_code=409,
-                detail="Message is being processed"
+                detail=(
+                    "Message is already being processed. "
+                    "Please retry shortly."
+                ),
             )
+
+    # ----------------------------------------------------
+    # SAVE MESSAGE
+    # ----------------------------------------------------
 
     media_url = None
     media_type = None
-
-    if file is not None:
-        if not file.filename:
-            if idem_key:
-                await idempotency.release(idem_key)
-
-            raise HTTPException(
-                status_code=400,
-                detail="File name is missing."
-            )
-
-        try:
-            media_url, media_type = await save_chat_upload(
-                file,
-                current_user.id
-            )
-        except HTTPException:
-            if idem_key:
-                await idempotency.release(idem_key)
-            raise
-
-    if not clean_content and not media_url:
-        if idem_key:
-            await idempotency.release(idem_key)
-
-        raise HTTPException(
-            status_code=400,
-            detail="Message cannot be empty."
-        )
-
-    message = ChatMessage(
-        sender_id=current_user.id,
-        receiver_id=receiver.id,
-        content=clean_content or None,
-        media_url=media_url,
-        media_type=media_type,
-        reply_to_message_id=reply_to_message_id,
-        is_read=0,
-        is_deleted=0,
-        created_at=utc_now(),
-    )
+    message_saved = False
 
     try:
-        db.add(message)
-        db.commit()
-        db.refresh(message)
 
-    except Exception:
-        db.rollback()
+        if file is not None:
+
+            if not file.filename:
+                raise HTTPException(
+                    status_code=400,
+                    detail="File name is missing.",
+                )
+
+            media_url, media_type = await save_chat_upload(
+                file,
+                current_user.id,
+            )
+
+        if not clean_content and not media_url:
+            raise HTTPException(
+                status_code=400,
+                detail="Message cannot be empty.",
+            )
+
+        message = ChatMessage(
+            sender_id=current_user.id,
+            receiver_id=receiver.id,
+            content=clean_content or None,
+            media_url=media_url,
+            media_type=media_type,
+            reply_to_message_id=reply_to_message_id,
+            is_read=0,
+            is_delivered=0,
+            is_deleted=0,
+            created_at=utc_now(),
+        )
+
+        try:
+
+            db.add(message)
+            db.commit()
+            db.refresh(message)
+
+            message_saved = True
+
+        except Exception:
+
+            db.rollback()
+
+            logging.exception(
+                "Database error while saving chat message"
+            )
+
+            raise HTTPException(
+                status_code=500,
+                detail="Message could not be saved.",
+            )
+
+        # ------------------------------------------------
+        # RESPONSE
+        # ------------------------------------------------
+
+        serialized = serialize_message(message)
+
+        response_body = {
+            "success": True,
+            "message": serialized,
+        }
+
+        # ------------------------------------------------
+        # IDEMPOTENCY RESULT
+        # ------------------------------------------------
 
         if idem_key:
-            await idempotency.release(idem_key)
 
-        if media_url:
+            try:
+
+                await idempotency.store_result(
+                    idem_key,
+                    response_body,
+                )
+
+                idem_result_stored = True
+
+            except Exception:
+
+                logging.exception(
+                    "Could not store chat idempotency result"
+                )
+
+        # ------------------------------------------------
+        # REDIS CACHE
+        # ------------------------------------------------
+
+        try:
+
+            await message_cache.push_chat_message(
+                message
+            )
+
+        except Exception:
+
+            logging.exception(
+                "Could not update recent chat message cache"
+            )
+
+        # ------------------------------------------------
+        # UNREAD COUNTER
+        # ------------------------------------------------
+
+        try:
+
+            await message_cache.incr_unread(
+                receiver.id,
+                room_id=current_user.id,
+            )
+
+        except Exception:
+
+            logging.exception(
+                "Could not increment chat unread counter"
+            )
+
+        # ------------------------------------------------
+        # REALTIME MESSAGE DELIVERY
+        # ------------------------------------------------
+
+        try:
+
+            await chat_manager.send_to_user(
+                receiver.id,
+                {
+                    "type": "message",
+                    "message": serialized,
+                },
+            )
+
+        except Exception:
+
+            logging.exception(
+                "Realtime chat message delivery failed"
+            )
+
+        # ------------------------------------------------
+        # PUSH NOTIFICATION
+        # ------------------------------------------------
+
+        try:
+
+            await _push_if_offline(
+                db=db,
+                receiver=receiver,
+                sender=current_user,
+                content=clean_content,
+                media_type=media_type,
+            )
+
+        except Exception:
+
+            logging.exception(
+                "Chat push notification failed"
+            )
+
+        # Database save is successful even if optional
+        # Redis, WebSocket or FCM operations fail.
+
+        return response_body
+
+    except HTTPException:
+
+        if not message_saved and media_url:
+
             try:
                 delete_chat_media(media_url)
+
             except Exception:
                 logging.exception(
-                    "Failed to delete orphaned chat media: %s",
-                    media_url
+                    "Could not delete unused chat media: %s",
+                    media_url,
+                )
+
+        raise
+
+    except Exception:
+
+        logging.exception(
+            "Unexpected error in send_message"
+        )
+
+        if not message_saved and media_url:
+
+            try:
+                delete_chat_media(media_url)
+
+            except Exception:
+                logging.exception(
+                    "Could not delete unused chat media: %s",
+                    media_url,
                 )
 
         raise HTTPException(
             status_code=500,
-            detail="Message could not be saved."
+            detail=(
+                "Message could not be processed."
+                if not message_saved
+                else "Message was saved, but a follow-up operation failed."
+            ),
         )
 
-    # Write-through cache
-    await message_cache.push_chat_message(message)
+    finally:
 
-    # FIX: key unread counter by sender (per-conversation) not room_id=0
-    await message_cache.incr_unread(receiver.id, room_id=current_user.id)
+        # Keep successful idempotency results available
+        # for retry requests.
 
-    serialized = serialize_message(message)
-    response_body = {
-        "success": True,
-        "message": serialized
-    }
+        if (
+            lock_acquired
+            and idem_key
+            and not idem_result_stored
+        ):
 
-    if idem_key:
-        await idempotency.store_result(idem_key, response_body)
+            try:
+                await idempotency.release(idem_key)
 
-    # Realtime broadcast
-    await chat_manager.send_to_user(
-        receiver.id,
-        {
-            "type": "message",
-            "message": serialized
-        }
-    )
+            except Exception:
 
-    # FIX: push notification when receiver is offline
-    await _push_if_offline(
-        db=db,
-        receiver=receiver,
-        sender=current_user,
-        content=clean_content,
-        media_type=media_type,
-    )
-
-    return response_body
+                logging.exception(
+                    "Could not release chat idempotency lock"
+                )
 
 
-# =========================================================
-# CHAT PRESENCE / TYPING WEBSOCKET (Redis-backed)
-# =========================================================
+# ========================================================
+# PRESENCE HEARTBEAT
+# ========================================================
 
 async def _presence_heartbeat(user_id: int):
-    """
-    FIX: keep the user's presence TTL refreshed while the WS is open.
-    Without this, presence_service.set_online (TTL=60s) expires and
-    the user appears offline even though they're connected.
-    """
+
     try:
+
         while True:
+
             await asyncio.sleep(30)
+
             try:
-                await presence_service.set_online(user_id)
+
+                await presence_service.set_online(
+                    user_id
+                )
+
             except Exception:
-                logging.exception("Presence heartbeat refresh failed")
+
+                logging.exception(
+                    "Presence heartbeat refresh failed"
+                )
+
     except asyncio.CancelledError:
         raise
 
+
+# ========================================================
+# LAST SEEN
+# ========================================================
+
+def _last_seen_value(user):
+
+    value = getattr(user, "last_seen_at", None)
+
+    return value.isoformat() if value else None
+
+
+# ========================================================
+# CHAT PRESENCE / TYPING WEBSOCKET
+# ========================================================
 
 @router.websocket("/ws/{partner_user_id}")
 async def chat_presence_websocket(
     websocket: WebSocket,
     partner_user_id: str,
 ):
+
     db = SessionLocal()
 
     current_user = None
     partner = None
+
     registered = False
-    heartbeat_task = None                     # FIX
+    heartbeat_task = None
 
     try:
-        # ---------- AUTH ----------
-        session_token = websocket.cookies.get(SESSION_COOKIE_NAME)
-        if not session_token:
-            session_token = websocket.query_params.get("token")
+
+        # ------------------------------------------------
+        # AUTHENTICATION
+        # ------------------------------------------------
+
+        session_token = websocket.cookies.get(
+            SESSION_COOKIE_NAME
+        )
 
         if not session_token:
-            logging.warning("Chat WS auth failed: no session cookie or token; partner=%s", partner_user_id)
+            session_token = websocket.query_params.get(
+                "token"
+            )
+
+        if not session_token:
+
+            logging.warning(
+                "Chat WS auth failed: missing session token"
+            )
+
             await websocket.close(code=4401)
             return
 
-        # Redis cache first
-        current_user = None
-        cached = await session_service.get_session(session_token)
+        # Redis session
+        cached = await session_service.get_session(
+            session_token
+        )
+
         if cached:
+
             current_user = (
                 db.query(User)
-                .filter(User.id == cached.get("user_id"))
+                .filter(
+                    User.id == cached.get("user_id")
+                )
                 .first()
             )
-            if current_user is not None and not getattr(current_user, "is_active", True):
+
+            if (
+                current_user is not None
+                and not getattr(
+                    current_user,
+                    "is_active",
+                    True,
+                )
+            ):
                 current_user = None
 
-        # DB fallback
+        # Database fallback
         if current_user is None:
+
             session = (
                 db.query(UserSession)
-                .filter(UserSession.session_token == session_token)
+                .filter(
+                    UserSession.session_token == session_token
+                )
                 .first()
             )
+
             if session is None or not session.is_active:
-                logging.warning("Chat WS auth failed: session missing or inactive; partner=%s", partner_user_id)
                 await websocket.close(code=4401)
                 return
+
             if session.expires_at is None:
                 await websocket.close(code=4401)
                 return
+
             expires_at = session.expires_at
+
             if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=timezone.utc)
+                expires_at = expires_at.replace(
+                    tzinfo=timezone.utc
+                )
+
             if datetime.now(timezone.utc) >= expires_at:
                 await websocket.close(code=4401)
                 return
+
             current_user = (
                 db.query(User)
                 .filter(User.id == session.user_id)
                 .first()
             )
-            if current_user is None or not getattr(current_user, "is_active", True):
+
+            if (
+                current_user is None
+                or not getattr(
+                    current_user,
+                    "is_active",
+                    True,
+                )
+            ):
                 await websocket.close(code=4401)
                 return
-            await session_service.cache_session(session_token, current_user.id, expires_at)
 
-        partner = find_user(db, partner_user_id)
+            await session_service.cache_session(
+                session_token,
+                current_user.id,
+                expires_at,
+            )
+
+        # ------------------------------------------------
+        # PARTNER VALIDATION
+        # ------------------------------------------------
+
+        partner = find_user(
+            db,
+            partner_user_id,
+        )
+
         if partner is None or not partner.is_active:
-            logging.warning("Chat WS rejected: partner missing or inactive; partner=%s", partner_user_id)
             await websocket.close(code=4404)
             return
 
         try:
-            require_connected(db, current_user.id, partner.id)
+
+            require_connected(
+                db,
+                current_user.id,
+                partner.id,
+            )
+
         except HTTPException:
-            logging.warning("Chat WS rejected: users are not connected; partner=%s", partner_user_id)
+
             await websocket.close(code=4403)
             return
 
         partner_id = partner.id
-        partner_last_seen = _last_seen_value(partner)
 
-        # ---------- ACCEPT + REGISTER ----------
+        partner_last_seen = _last_seen_value(
+            partner
+        )
+
+        # ------------------------------------------------
+        # CONNECT SOCKET
+        # ------------------------------------------------
+
         await websocket.accept()
 
-        await chat_manager.connect(current_user.id, websocket)
+        await chat_manager.connect(
+            current_user.id,
+            websocket,
+        )
+
         registered = True
 
-        # FIX: start presence heartbeat so TTL never expires
+        # Start presence heartbeat
+        await presence_service.set_online(
+            current_user.id
+        )
+
         heartbeat_task = asyncio.create_task(
             _presence_heartbeat(current_user.id),
             name=f"chat-presence-{current_user.id}",
         )
 
-        partner_online = await presence_service.is_online(partner_id)
+        partner_online = await presence_service.is_online(
+            partner_id
+        )
 
+        # Send partner presence to current user
         await websocket.send_json({
             "type": "presence",
             "user_id": partner_id,
             "online": partner_online,
-            "last_seen": None if partner_online else partner_last_seen,
+            "last_seen": (
+                None if partner_online
+                else partner_last_seen
+            ),
         })
 
+        # Notify partner that current user is online
         await chat_manager.send_presence(
             receiver_id=partner_id,
             user_id=current_user.id,
@@ -847,32 +1412,64 @@ async def chat_presence_websocket(
             last_seen=None,
         )
 
-        # ---------- EVENT LOOP ----------
+        # ------------------------------------------------
+        # SOCKET EVENT LOOP
+        # ------------------------------------------------
+
         while True:
+
             payload = await websocket.receive_json()
 
             if not isinstance(payload, dict):
                 continue
 
-            if payload.get("type") == "typing":
+            event_type = payload.get("type")
+
+            # --------------------------------------------
+            # TYPING
+            # --------------------------------------------
+
+            if event_type == "typing":
+
                 await chat_manager.send_typing(
                     sender_id=current_user.id,
                     receiver_id=partner_id,
-                    is_typing=payload.get("typing") is True,
+                    is_typing=(
+                        payload.get("typing") is True
+                    ),
                 )
 
-            elif payload.get("type") == "ping":
-                # FIX: client-initiated heartbeat also refreshes presence
-                await presence_service.set_online(current_user.id)
+            # --------------------------------------------
+            # PING / PONG
+            # --------------------------------------------
+
+            elif event_type == "ping":
+
+                await presence_service.set_online(
+                    current_user.id
+                )
+
                 try:
-                    await websocket.send_json({"type": "pong"})
+
+                    await websocket.send_json({
+                        "type": "pong"
+                    })
+
                 except Exception:
                     pass
 
-            elif payload.get("type") == "delivered":
+            # --------------------------------------------
+            # MESSAGE DELIVERED
+            # --------------------------------------------
+
+            elif event_type == "delivered":
+
                 message_id = payload.get("message_id")
 
-                if not isinstance(message_id, int):
+                if (
+                    not isinstance(message_id, int)
+                    or isinstance(message_id, bool)
+                ):
                     continue
 
                 message = (
@@ -887,6 +1484,7 @@ async def chat_presence_websocket(
                 )
 
                 if message and not message.is_delivered:
+
                     message.is_delivered = 1
                     db.commit()
 
@@ -898,10 +1496,18 @@ async def chat_presence_websocket(
                         },
                     )
 
-            elif payload.get("type") == "read":
+            # --------------------------------------------
+            # MESSAGE READ
+            # --------------------------------------------
+
+            elif event_type == "read":
+
                 message_id = payload.get("message_id")
 
-                if not isinstance(message_id, int):
+                if (
+                    not isinstance(message_id, int)
+                    or isinstance(message_id, bool)
+                ):
                     continue
 
                 message = (
@@ -916,6 +1522,7 @@ async def chat_presence_websocket(
                 )
 
                 if message and not message.is_read:
+
                     message.is_read = 1
                     db.commit()
 
@@ -929,60 +1536,106 @@ async def chat_presence_websocket(
 
     except WebSocketDisconnect:
         pass
+
     except Exception:
-        logging.exception("Chat WS error")
+
+        logging.exception(
+            "Chat WS error"
+        )
+
     finally:
-        # FIX: always cancel heartbeat before teardown
+
+        # ------------------------------------------------
+        # CANCEL HEARTBEAT
+        # ------------------------------------------------
+
         if heartbeat_task is not None:
+
             heartbeat_task.cancel()
+
             try:
                 await heartbeat_task
+
             except asyncio.CancelledError:
                 pass
+
             except Exception:
-                logging.exception("Presence heartbeat shutdown error")
+
+                logging.exception(
+                    "Presence heartbeat shutdown error"
+                )
+
+        # ------------------------------------------------
+        # DISCONNECT
+        # ------------------------------------------------
 
         if registered and current_user is not None:
-            went_offline = await chat_manager.disconnect(current_user.id, websocket)
 
-            if went_offline:
-                last_seen = None
-                try:
-                    last_seen_db = SessionLocal()
+            try:
+
+                went_offline = await chat_manager.disconnect(
+                    current_user.id,
+                    websocket,
+                )
+
+                if went_offline:
+
+                    last_seen = None
+
                     try:
-                        user = (
-                            last_seen_db.query(User)
-                            .filter(User.id == current_user.id)
-                            .first()
-                        )
-                        if user is not None:
-                            user.last_seen_at = utc_now()
-                            last_seen_db.commit()
-                            last_seen = _last_seen_value(user)
-                    finally:
-                        last_seen_db.close()
-                except Exception:
-                    pass
 
-                if partner is not None:
-                    await chat_manager.send_presence(
-                        receiver_id=partner.id,
-                        user_id=current_user.id,
-                        is_online=False,
-                        last_seen=last_seen,
-                    )
+                        last_seen_db = SessionLocal()
+
+                        try:
+
+                            user = (
+                                last_seen_db.query(User)
+                                .filter(
+                                    User.id == current_user.id
+                                )
+                                .first()
+                            )
+
+                            if user is not None:
+
+                                user.last_seen_at = utc_now()
+
+                                last_seen_db.commit()
+
+                                last_seen = _last_seen_value(
+                                    user
+                                )
+
+                        finally:
+                            last_seen_db.close()
+
+                    except Exception:
+
+                        logging.exception(
+                            "Could not update last seen"
+                        )
+
+                    if partner is not None:
+
+                        await chat_manager.send_presence(
+                            receiver_id=partner.id,
+                            user_id=current_user.id,
+                            is_online=False,
+                            last_seen=last_seen,
+                        )
+
+            except Exception:
+
+                logging.exception(
+                    "Chat WebSocket disconnect cleanup failed"
+                )
 
         db.close()
 
 
-def _last_seen_value(user):
-    value = getattr(user, "last_seen_at", None)
-    return value.isoformat() if value else None
-
-
-# =========================================================
+# ========================================================
 # MARK CHAT READ
-# =========================================================
+# ========================================================
 
 @router.post("/{user_id}/read")
 async def mark_chat_read(
@@ -990,13 +1643,28 @@ async def mark_chat_read(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    current_user = await get_current_user(request, db)
-    chat_user = find_user(db, user_id)
+
+    current_user = await get_current_user(
+        request,
+        db,
+    )
+
+    chat_user = find_user(
+        db,
+        user_id,
+    )
 
     if chat_user is None or not chat_user.is_active:
-        raise HTTPException(status_code=404, detail="Chat user not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Chat user not found.",
+        )
 
-    require_connected(db, current_user.id, chat_user.id)
+    require_connected(
+        db,
+        current_user.id,
+        chat_user.id,
+    )
 
     messages = (
         db.query(ChatMessage)
@@ -1008,20 +1676,52 @@ async def mark_chat_read(
         )
         .all()
     )
+
     for message in messages:
         message.is_read = 1
 
     db.commit()
 
-    # FIX: clear the per-conversation unread counter
-    await message_cache.clear_unread(current_user.id, chat_user.id)
+    # FIX: invalidate cached messages after read updates.
+    await message_cache.invalidate_chat(
+        current_user.id,
+        chat_user.id,
+    )
 
-    return {"success": True, "marked_read": len(messages)}
+    # Clear unread counter.
+    await message_cache.clear_unread(
+        current_user.id,
+        chat_user.id,
+    )
+
+    # Notify sender that messages have been read.
+    for message in messages:
+
+        try:
+
+            await chat_manager.send_to_user(
+                chat_user.id,
+                {
+                    "type": "read",
+                    "message_id": message.id,
+                },
+            )
+
+        except Exception:
+
+            logging.exception(
+                "Could not send read receipt"
+            )
+
+    return {
+        "success": True,
+        "marked_read": len(messages),
+    }
 
 
-# =========================================================
-# DELETE OWN MESSAGE (cache invalidated)
-# =========================================================
+# ========================================================
+# DELETE OWN MESSAGE
+# ========================================================
 
 @router.post("/message/{message_id}/delete")
 async def delete_message(
@@ -1029,18 +1729,61 @@ async def delete_message(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    current_user = await get_current_user(request, db)
-    message = db.query(ChatMessage).filter(ChatMessage.id == message_id).first()
+
+    current_user = await get_current_user(
+        request,
+        db,
+    )
+
+    message = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.id == message_id)
+        .first()
+    )
 
     if message is None:
-        raise HTTPException(status_code=404, detail="Message not found.")
+        raise HTTPException(
+            status_code=404,
+            detail="Message not found.",
+        )
 
     if message.sender_id != current_user.id:
-        raise HTTPException(status_code=403, detail="You can delete only your own message.")
+        raise HTTPException(
+            status_code=403,
+            detail="You can delete only your own message.",
+        )
+
+    sender_id = message.sender_id
+    receiver_id = message.receiver_id
 
     message.is_deleted = 1
+
     db.commit()
 
-    await message_cache.invalidate_chat(message.sender_id, message.receiver_id)
+    # Invalidate both participants' conversation cache.
+    await message_cache.invalidate_chat(
+        sender_id,
+        receiver_id,
+    )
 
-    return {"success": True, "message": "Message deleted."}
+    # Notify receiver about deletion.
+    try:
+
+        await chat_manager.send_to_user(
+            receiver_id,
+            {
+                "type": "message_deleted",
+                "message_id": message_id,
+            },
+        )
+
+    except Exception:
+
+        logging.exception(
+            "Could not send message deletion event"
+        )
+
+    return {
+        "success": True,
+        "message": "Message deleted.",
+    }
