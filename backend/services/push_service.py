@@ -28,13 +28,16 @@ def send_chat_push_notification(
             "peer_id": str(peer_id) if peer_id else "",
         }
 
-        message = messaging.Message(
-            notification=messaging.Notification(
-                title=title,
-                body=body,
-            ),
-            data=data_payload,
-            token=receiver_fcm_token,
+        data_payload.update({
+    "title": title,
+    "body": body,
+    "notification_id": f"{chat_type}-{sender_id}-{peer_id}",
+    "url": "/",
+})
+
+message = messaging.Message(
+    data=data_payload,
+    token=receiver_fcm_token,
             android=messaging.AndroidConfig(
                 priority="high",
                 notification=messaging.AndroidNotification(
