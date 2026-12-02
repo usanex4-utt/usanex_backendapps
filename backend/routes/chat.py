@@ -602,6 +602,7 @@ async def _push_if_offline(
                 "type": "chat_message",
                 "sender_id": str(sender.id),
                 "sender_user_id": str(sender.user_id),
+                "url": f"https://uxanexapps.vercel.app/chat/{sender.user_id or sender.id}",
             },
         )
 
