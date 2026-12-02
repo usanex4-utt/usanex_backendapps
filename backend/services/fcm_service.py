@@ -1,10 +1,9 @@
 
 # =========================================================
-# USANEX — FIREBASE CLOUD MESSAGING SERVICE
+# USANEX - FIREBASE CLOUD MESSAGING SERVICE
 # backend/services/fcm_service.py
 # =========================================================
 
-import os
 import logging
 from typing import Optional, List, Dict, Any
 
@@ -22,11 +21,6 @@ logger = logging.getLogger(__name__)
 
 ANDROID_CHANNEL_ID = "usanex_default_v2"
 FCM_BATCH_SIZE = 500
-
-# Set these to your real, publicly accessible URLs.
-WEBPUSH_ICON = os.getenv("FCM_WEBPUSH_ICON")
-WEBPUSH_BADGE = os.getenv("FCM_WEBPUSH_BADGE")
-WEBPUSH_LINK = os.getenv("FCM_WEBPUSH_LINK")
 
 
 # =========================================================
@@ -70,6 +64,7 @@ async def send_push_to_user(
     body: str = "",
     data: Optional[Dict[str, Any]] = None,
 ):
+
     if user_id is None:
         return {
             "success": False,
@@ -91,6 +86,11 @@ async def send_push_to_user(
         own_session = True
 
     try:
+
+        # ==============================================
+        # GET USER TOKENS
+        # ==============================================
+
         token_rows = (
             db.query(UserDeviceToken.fcm_token)
             .filter(
@@ -118,41 +118,33 @@ async def send_push_to_user(
                 "removed_tokens": 0,
             }
 
+        # ==============================================
+        # PREPARE DATA PAYLOAD
+        # ==============================================
+
         safe_data = {
             str(key): str(value)
             for key, value in (data or {}).items()
             if value is not None
         }
 
-        # Include title/body in data as a fallback for
-        # clients receiving data-only notification payloads.
         safe_data.setdefault("title", title)
         safe_data.setdefault("body", body)
+
+        # ==============================================
+        # CREATE FIREBASE MESSAGES
+        # ==============================================
 
         messages = []
 
         for token in token_list:
-            web_notification_args = {
-                "title": title,
-                "body": body,
-            }
 
-            if WEBPUSH_ICON:
-                web_notification_args["icon"] = WEBPUSH_ICON
-
-            if WEBPUSH_BADGE:
-                web_notification_args["badge"] = WEBPUSH_BADGE
-
-            webpush_options = {}
-
-            notification_link = safe_data.get("url") or WEBPUSH_LINK
-            if notification_link:
-                webpush_options["fcm_options"] = (
-                    messaging.WebpushFCMOptions(
-                        link=notification_link
-                    )
-                )
-
+            # Android and iOS receive native notification.
+            # Web receives data-only notification.
+            #
+            # NOTE:
+            # This implementation assumes web tokens are
+            # handled by a separate web-specific sender.
             message = messaging.Message(
                 notification=messaging.Notification(
                     title=title,
@@ -177,31 +169,33 @@ async def send_push_to_user(
                     },
                     payload=messaging.APNSPayload(
                         aps=messaging.Aps(
+                            alert=messaging.ApsAlert(
+                                title=title,
+                                body=body,
+                            ),
                             sound="default",
                             badge=1,
                         )
                     ),
                 ),
-
-                webpush=messaging.WebpushConfig(
-                    headers={
-                        "Urgency": "high",
-                        "TTL": "86400",
-                    },
-                    notification=messaging.WebpushNotification(
-                        **web_notification_args
-                    ),
-                    **webpush_options,
-                ),
             )
 
             messages.append(message)
+
+        # ==============================================
+        # SEND IN BATCHES
+        # ==============================================
 
         total_success = 0
         total_failure = 0
         invalid_tokens = []
 
-        for start in range(0, len(messages), FCM_BATCH_SIZE):
+        for start in range(
+            0,
+            len(messages),
+            FCM_BATCH_SIZE,
+        ):
+
             batch_messages = messages[
                 start:start + FCM_BATCH_SIZE
             ]
@@ -211,6 +205,7 @@ async def send_push_to_user(
             ]
 
             try:
+
                 response = await messaging.send_each_async(
                     batch_messages
                 )
@@ -222,6 +217,7 @@ async def send_push_to_user(
                     batch_tokens,
                     response.responses,
                 ):
+
                     if result.success:
                         continue
 
@@ -237,6 +233,7 @@ async def send_push_to_user(
                         invalid_tokens.append(token)
 
             except Exception:
+
                 total_failure += len(batch_messages)
 
                 logger.exception(
@@ -244,8 +241,15 @@ async def send_push_to_user(
                     user_id,
                 )
 
+        # ==============================================
+        # CLEAN INVALID TOKENS
+        # ==============================================
+
         if invalid_tokens:
-            _cleanup_failed_tokens(db, invalid_tokens)
+            _cleanup_failed_tokens(
+                db,
+                invalid_tokens,
+            )
 
         logger.info(
             "[fcm] Final user=%s success=%s failure=%s removed=%s",
@@ -263,9 +267,12 @@ async def send_push_to_user(
         }
 
     except Exception as error:
+
         db.rollback()
 
-        logger.exception("[fcm] Notification service error")
+        logger.exception(
+            "[fcm] Notification service error"
+        )
 
         return {
             "success": False,
@@ -273,5 +280,6 @@ async def send_push_to_user(
         }
 
     finally:
+
         if own_session:
             db.close()
