@@ -42,7 +42,7 @@ message = messaging.Message(
                 priority="high",
                 notification=messaging.AndroidNotification(
                     sound="default",
-                    channel_id="chat_messages",
+                    channel_id="usanex_default_v2",
                 ),
             ),
             apns=messaging.APNSConfig(
