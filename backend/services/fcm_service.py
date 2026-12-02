@@ -145,12 +145,14 @@ async def send_push_to_user(
 
             webpush_options = {}
 
-            if WEBPUSH_LINK:
-                webpush_options["fcm_options"] = (
-                    messaging.WebpushFCMOptions(
-                        link=WEBPUSH_LINK
-                    )
+            notification_link = safe_data.get("url") or WEBPUSH_LINK
+
+            if notification_link:
+               webpush_options["fcm_options"] = (
+                messaging.WebpushFCMOptions(
+                 link=notification_link
                 )
+               )
 
             message = messaging.Message(
                 notification=messaging.Notification(
