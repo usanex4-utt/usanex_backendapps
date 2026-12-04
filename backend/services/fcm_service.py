@@ -215,11 +215,7 @@ async def send_push_to_user(
 
             messages.append(message)
             
-                    **webpush_options,
-                ),
-            )
-
-            messages.append(message)
+                    
 
         total_success = 0
         total_failure = 0
