@@ -575,6 +575,7 @@ async def _push_if_offline(
     sender,
     content,
     media_type,
+    message_id,p
 ):
 
     try:
@@ -600,6 +601,7 @@ async def _push_if_offline(
             body=body,
             data={
                 "type": "chat_message",
+                "message_id": str(message_id),
                 "sender_id": str(sender.id),
                 "sender_user_id": str(sender.user_id),
                 "url": f"https://uxanexapps.vercel.app/chat/{sender.user_id or sender.id}",
@@ -1101,6 +1103,7 @@ async def send_message(
                 sender=current_user,
                 content=clean_content,
                 media_type=media_type,
+                message_id=message.id,
             )
 
         except Exception:
