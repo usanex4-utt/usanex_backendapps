@@ -271,6 +271,7 @@ app = FastAPI(
         "Couple Chat, Reels, Search, Users and NEXA AI assistant."
     ),
     lifespan=lifespan,
+    telemetry={"logs": False},
 )
 
 
