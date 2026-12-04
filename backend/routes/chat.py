@@ -1788,3 +1788,125 @@ async def delete_message(
         "success": True,
         "message": "Message deleted.",
     }
+
+
+
+# ========================================================
+# HOME CHAT ACTIVITY WEBSOCKET
+# Receives chat events for the logged-in user on Home.
+# ========================================================
+
+@router.websocket("/home/ws")
+async def home_chat_websocket(websocket: WebSocket):
+
+    db = SessionLocal()
+    current_user = None
+    registered = False
+    heartbeat_task = None
+
+    try:
+        session_token = websocket.cookies.get(SESSION_COOKIE_NAME)
+
+        if not session_token:
+            session_token = websocket.query_params.get("token")
+
+        if not session_token:
+            await websocket.close(code=4401)
+            return
+
+        # Redis-first session authentication
+        cached = await session_service.get_session(session_token)
+
+        if cached:
+            current_user = (
+                db.query(User)
+                .filter(User.id == cached.get("user_id"))
+                .first()
+            )
+
+            if current_user is not None and not getattr(
+                current_user, "is_active", True
+            ):
+                current_user = None
+
+        # Database fallback
+        if current_user is None:
+            session = (
+                db.query(UserSession)
+                .filter(UserSession.session_token == session_token)
+                .first()
+            )
+
+            if session is None or not session.is_active or not session.expires_at:
+                await websocket.close(code=4401)
+                return
+
+            expires_at = session.expires_at
+
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+            if datetime.now(timezone.utc) >= expires_at:
+                await websocket.close(code=4401)
+                return
+
+            current_user = (
+                db.query(User)
+                .filter(User.id == session.user_id)
+                .first()
+            )
+
+            if current_user is None or not getattr(
+                current_user, "is_active", True
+            ):
+                await websocket.close(code=4401)
+                return
+
+            await session_service.cache_session(
+                session_token,
+                current_user.id,
+                expires_at,
+            )
+
+        await websocket.accept()
+
+        await chat_manager.connect(current_user.id, websocket)
+        registered = True
+
+        await presence_service.set_online(current_user.id)
+
+        heartbeat_task = asyncio.create_task(
+            _presence_heartbeat(current_user.id),
+            name=f"home-chat-presence-{current_user.id}",
+        )
+
+        while True:
+            payload = await websocket.receive_json()
+
+            if isinstance(payload, dict) and payload.get("type") == "ping":
+                await websocket.send_json({"type": "pong"})
+
+    except WebSocketDisconnect:
+        pass
+
+    except Exception:
+        logging.exception("Home Chat WebSocket error")
+
+    finally:
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logging.exception("Home heartbeat shutdown error")
+
+        if registered and current_user is not None:
+            try:
+                await chat_manager.disconnect(current_user.id, websocket)
+            except Exception:
+                logging.exception("Home Chat WebSocket disconnect error")
+
+        db.close()
+            
