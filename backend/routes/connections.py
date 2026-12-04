@@ -4,7 +4,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-from sqlalchemy import or_
+from sqlalchemy import or_, func, case
 from sqlalchemy.orm import Session
 
 from ..database.database import get_db
@@ -16,6 +16,7 @@ from ..database.models import (
     ConnectionNotification,
     UserConnection,
     UserConnectionCategory,
+    ChatMessage,
 )
 from .auth import get_current_user_from_request
 
@@ -830,11 +831,11 @@ async def remove_personal_category(connected_user_id: str, request: Request, db:
 # ============================================================
 # HOME CONNECTIONS
 # ============================================================
-
 @router.get("")
 @router.get("/")
 async def get_connections(request: Request, db: Session = Depends(get_db)):
     current_user = await get_authenticated_user(request, db)
+
     rows = (
         db.query(UserConnection)
         .filter(
@@ -848,11 +849,42 @@ async def get_connections(request: Request, db: Session = Depends(get_db)):
         .all()
     )
 
+    # Har connected person ke saath latest message time nikaalo
+    other_user_id = case(
+        (ChatMessage.sender_id == current_user.id, ChatMessage.receiver_id),
+        else_=ChatMessage.sender_id,
+    )
+
+    message_times = (
+        db.query(
+            other_user_id.label("other_id"),
+            func.max(ChatMessage.created_at).label("last_message_at"),
+        )
+        .filter(
+            or_(
+                ChatMessage.sender_id == current_user.id,
+                ChatMessage.receiver_id == current_user.id,
+            )
+        )
+        .group_by(other_user_id)
+        .all()
+    )
+
+    last_message_map = {
+        item.other_id: item.last_message_at
+        for item in message_times
+    }
+
     users = []
     seen = set()
 
     for row in rows:
-        other_id = row.user_two_id if row.user_one_id == current_user.id else row.user_one_id
+        other_id = (
+            row.user_two_id
+            if row.user_one_id == current_user.id
+            else row.user_one_id
+        )
+
         if other_id in seen:
             continue
         seen.add(other_id)
@@ -861,8 +893,13 @@ async def get_connections(request: Request, db: Session = Depends(get_db)):
         if user is None:
             continue
 
-        personal_category = get_personal_category(db, current_user.id, user.id)
+        personal_category = get_personal_category(
+            db, current_user.id, user.id
+        )
         category = personal_category.category if personal_category else None
+
+        last_message_at = last_message_map.get(other_id)
+        connection_created_at = row.created_at
 
         users.append({
             "id": user.id,
@@ -875,6 +912,14 @@ async def get_connections(request: Request, db: Session = Depends(get_db)):
             "connection_type": category,
             "connection_status": "connected",
             "is_connected": True,
+            "last_message_at": (
+                last_message_at.isoformat()
+                if last_message_at else None
+            ),
+            "connection_created_at": (
+                connection_created_at.isoformat()
+                if connection_created_at else None
+            ),
         })
 
     return {"success": True, "users": users, "connections": users}
