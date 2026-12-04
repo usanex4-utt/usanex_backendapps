@@ -930,6 +930,7 @@ async def get_connections(request: Request, db: Session = Depends(get_db)):
             "connection_type": category,
             "connection_status": "connected",
             "is_connected": True,
+            "unread_count": unread_count_map.get(other_id, 0),
             "last_message_at": (
                 last_message_at.isoformat()
                 if last_message_at else None
