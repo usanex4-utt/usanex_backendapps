@@ -1880,11 +1880,47 @@ async def home_chat_websocket(websocket: WebSocket):
             name=f"home-chat-presence-{current_user.id}",
         )
 
-        while True:
+                while True:
             payload = await websocket.receive_json()
 
-            if isinstance(payload, dict) and payload.get("type") == "ping":
+            if not isinstance(payload, dict):
+                continue
+
+            event_type = payload.get("type")
+
+            if event_type == "ping":
                 await websocket.send_json({"type": "pong"})
+
+            elif event_type == "delivered":
+                message_id = payload.get("message_id")
+
+                if (
+                    not isinstance(message_id, int)
+                    or isinstance(message_id, bool)
+                ):
+                    continue
+
+                message = (
+                    db.query(ChatMessage)
+                    .filter(
+                        ChatMessage.id == message_id,
+                        ChatMessage.receiver_id == current_user.id,
+                        ChatMessage.is_deleted == 0,
+                    )
+                    .first()
+                )
+
+                if message and not message.is_delivered:
+                    message.is_delivered = 1
+                    db.commit()
+
+                    await chat_manager.send_to_user(
+                        message.sender_id,
+                        {
+                            "type": "delivered",
+                            "message_id": message.id,
+                        },
+                    )
 
     except WebSocketDisconnect:
         pass
