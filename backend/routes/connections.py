@@ -874,6 +874,24 @@ async def get_connections(request: Request, db: Session = Depends(get_db)):
         item.other_id: item.last_message_at
         for item in message_times
     }
+    unread_rows = (
+        db.query(
+            ChatMessage.sender_id.label("other_id"),
+            func.count(ChatMessage.id).label("unread_count"),
+        )
+        .filter(
+            ChatMessage.receiver_id == current_user.id,
+            ChatMessage.is_read == 0,
+            ChatMessage.is_deleted == 0,
+        )
+        .group_by(ChatMessage.sender_id)
+        .all()
+    )
+
+    unread_count_map = {
+        item.other_id: item.unread_count
+        for item in unread_rows
+    }
 
     users = []
     seen = set()
