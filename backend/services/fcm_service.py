@@ -138,68 +138,83 @@ async def send_push_to_user(
         safe_data.setdefault("title", title)
         safe_data.setdefault("body", body)
 
+        
         messages = []
 
-        for token in token_list:
-            web_notification_args = {
-                "title": title,
-                "body": body,
-            }
-
-            if WEBPUSH_ICON:
-                web_notification_args["icon"] = WEBPUSH_ICON
-
-            if WEBPUSH_BADGE:
-                web_notification_args["badge"] = WEBPUSH_BADGE
-
-            webpush_options = {}
-
-            notification_link = safe_data.get("url") or WEBPUSH_LINK
-            if notification_link:
-                webpush_options["fcm_options"] = (
-                    messaging.WebpushFCMOptions(
-                        link=notification_link
-                    )
+        for token, device_type in token_devices:
+            if device_type == "android":
+                # Android data-only push:
+                # JS background task receives this payload.
+                message = messaging.Message(
+                    data=safe_data,
+                    token=token,
+                    android=messaging.AndroidConfig(
+                        priority="high",
+                    ),
                 )
 
-            message = messaging.Message(
-                notification=messaging.Notification(
-                    title=title,
-                    body=body,
-                ),
+            else:
+                # Preserve existing iOS and Web notification behavior.
+                web_notification_args = {
+                    "title": title,
+                    "body": body,
+                }
 
-                data=safe_data,
+                if WEBPUSH_ICON:
+                    web_notification_args["icon"] = WEBPUSH_ICON
 
-                token=token,
+                if WEBPUSH_BADGE:
+                    web_notification_args["badge"] = WEBPUSH_BADGE
 
-                android=messaging.AndroidConfig(
-                    priority="high",
-                    notification=messaging.AndroidNotification(
-                        channel_id=ANDROID_CHANNEL_ID,
-                        sound="default",
-                    ),
-                ),
+                webpush_options = {}
 
-                apns=messaging.APNSConfig(
-                    headers={
-                        "apns-priority": "10",
-                    },
-                    payload=messaging.APNSPayload(
-                        aps=messaging.Aps(
-                            sound="default",
-                            badge=1,
+                notification_link = safe_data.get("url") or WEBPUSH_LINK
+                if notification_link:
+                    webpush_options["fcm_options"] = (
+                        messaging.WebpushFCMOptions(
+                            link=notification_link
                         )
-                    ),
-                ),
+                    )
 
-                webpush=messaging.WebpushConfig(
-                    headers={
-                        "Urgency": "high",
-                        "TTL": "86400",
-                    },
-                    notification=messaging.WebpushNotification(
-                        **web_notification_args
+                message = messaging.Message(
+                    notification=messaging.Notification(
+                        title=title,
+                        body=body,
                     ),
+                    data=safe_data,
+                    token=token,
+                    android=messaging.AndroidConfig(
+                        priority="high",
+                        notification=messaging.AndroidNotification(
+                            channel_id=ANDROID_CHANNEL_ID,
+                            sound="default",
+                        ),
+                    ),
+                    apns=messaging.APNSConfig(
+                        headers={
+                            "apns-priority": "10",
+                        },
+                        payload=messaging.APNSPayload(
+                            aps=messaging.Aps(
+                                sound="default",
+                                badge=1,
+                            )
+                        ),
+                    ),
+                    webpush=messaging.WebpushConfig(
+                        headers={
+                            "Urgency": "high",
+                            "TTL": "86400",
+                        },
+                        notification=messaging.WebpushNotification(
+                            **web_notification_args
+                        ),
+                        **webpush_options,
+                    ),
+                )
+
+            messages.append(message)
+            
                     **webpush_options,
                 ),
             )
