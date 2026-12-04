@@ -1720,6 +1720,55 @@ async def mark_chat_read(
     }
 
 
+
+# ========================================================
+# ACKNOWLEDGE MESSAGE DELIVERY (PUSH RECEIVED)
+# ========================================================
+
+@router.post("/message/{message_id}/delivered")
+async def acknowledge_message_delivery(
+    message_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+
+    current_user = await get_current_user(request, db)
+
+    message = (
+        db.query(ChatMessage)
+        .filter(
+            ChatMessage.id == message_id,
+            ChatMessage.receiver_id == current_user.id,
+            ChatMessage.is_deleted == 0,
+        )
+        .first()
+    )
+
+    if message is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Message not found.",
+        )
+
+    if not message.is_delivered:
+        message.is_delivered = 1
+        db.commit()
+
+        await chat_manager.send_to_user(
+            message.sender_id,
+            {
+                "type": "delivered",
+                "message_id": message.id,
+            },
+        )
+
+    return {
+        "success": True,
+        "message_id": message.id,
+        "is_delivered": True,
+    }
+
+
 # ========================================================
 # DELETE OWN MESSAGE
 # ========================================================
