@@ -1880,7 +1880,7 @@ async def home_chat_websocket(websocket: WebSocket):
             name=f"home-chat-presence-{current_user.id}",
         )
 
-                while True:
+        while True:
             payload = await websocket.receive_json()
 
             if not isinstance(payload, dict):
