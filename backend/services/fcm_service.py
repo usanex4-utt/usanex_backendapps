@@ -92,7 +92,10 @@ async def send_push_to_user(
 
     try:
         token_rows = (
-            db.query(UserDeviceToken.fcm_token)
+            db.query(
+                UserDeviceToken.fcm_token,
+                UserDeviceToken.device_type,
+            )
             .filter(
                 UserDeviceToken.user_id == user_id,
                 UserDeviceToken.fcm_token.isnot(None),
@@ -100,9 +103,15 @@ async def send_push_to_user(
             .all()
         )
 
-        token_list = list(dict.fromkeys(
-            row[0] for row in token_rows if row[0]
+        token_devices = list(dict.fromkeys(
+            (row[0], (row[1] or "web").lower())
+            for row in token_rows
+            if row[0]
         ))
+
+        token_list = [
+            token for token, device_type in token_devices
+        ]
 
         if not token_list:
             logger.info(
