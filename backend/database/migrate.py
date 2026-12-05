@@ -200,6 +200,10 @@ def run_migrations():
         table_name="chat_messages",
         column_name="is_delivered",
     )
+    initialize_boolean_column(
+        table_name="chat_messages",
+        column_name="is_edited",
+    )
 
     # -----------------------------------------------------
     # 4. Initialize Reel download preference
