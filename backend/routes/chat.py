@@ -882,103 +882,7 @@ async def send_message(
                 detail="Invalid reply message.",
             )
 
-    # ========================================================
-# EDIT OWN TEXT MESSAGE
-# ========================================================
 
-@router.patch("/message/{message_id}/edit")
-async def edit_message(
-    message_id: int,
-    request: Request,
-    content: str = Body(..., embed=True),
-    db: Session = Depends(get_db),
-):
-
-    current_user = await get_current_user(
-        request,
-        db,
-    )
-
-    message = (
-        db.query(ChatMessage)
-        .filter(ChatMessage.id == message_id)
-        .first()
-    )
-
-    if message is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Message not found.",
-        )
-
-    if message.sender_id != current_user.id:
-        raise HTTPException(
-            status_code=403,
-            detail="You can edit only your own message.",
-        )
-
-    if message.is_deleted:
-        raise HTTPException(
-            status_code=400,
-            detail="Deleted messages cannot be edited.",
-        )
-
-    if message.media_url or message.media_type not in (None, "", "text"):
-        raise HTTPException(
-            status_code=400,
-            detail="Only text messages can be edited.",
-        )
-
-    clean_content = content.strip()
-
-    if not clean_content:
-        raise HTTPException(
-            status_code=400,
-            detail="Message cannot be empty.",
-        )
-
-    message.content = clean_content
-    message.is_edited = 1
-
-    try:
-        db.commit()
-        db.refresh(message)
-
-    except Exception:
-        db.rollback()
-        raise
-
-    sender_id = message.sender_id
-    receiver_id = message.receiver_id
-
-    await message_cache.invalidate_chat(
-        sender_id,
-        receiver_id,
-    )
-
-    serialized = serialize_message(message)
-
-    event = {
-        "type": "message_updated",
-        "message": serialized,
-    }
-
-    for participant_id in (sender_id, receiver_id):
-        try:
-            await chat_manager.send_to_user(
-                participant_id,
-                event,
-            )
-        except Exception:
-            logging.exception(
-                "Could not send edited message event to user %s",
-                participant_id,
-            )
-
-    return {
-        "success": True,
-        "message": serialized,
-    }
 
     # ----------------------------------------------------
     # IDEMPOTENCY
@@ -1941,6 +1845,103 @@ async def delete_message(
         "message": "Message deleted.",
     }
 
+# ========================================================
+# EDIT OWN TEXT MESSAGE
+# ========================================================
+
+@router.patch("/message/{message_id}/edit")
+async def edit_message(
+    message_id: int,
+    request: Request,
+    content: str = Body(..., embed=True),
+    db: Session = Depends(get_db),
+):
+
+    current_user = await get_current_user(
+        request,
+        db,
+    )
+
+    message = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.id == message_id)
+        .first()
+    )
+
+    if message is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Message not found.",
+        )
+
+    if message.sender_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="You can edit only your own message.",
+        )
+
+    if message.is_deleted:
+        raise HTTPException(
+            status_code=400,
+            detail="Deleted messages cannot be edited.",
+        )
+
+    if message.media_url or message.media_type not in (None, "", "text"):
+        raise HTTPException(
+            status_code=400,
+            detail="Only text messages can be edited.",
+        )
+
+    clean_content = content.strip()
+
+    if not clean_content:
+        raise HTTPException(
+            status_code=400,
+            detail="Message cannot be empty.",
+        )
+
+    message.content = clean_content
+    message.is_edited = 1
+
+    try:
+        db.commit()
+        db.refresh(message)
+
+    except Exception:
+        db.rollback()
+        raise
+
+    sender_id = message.sender_id
+    receiver_id = message.receiver_id
+
+    await message_cache.invalidate_chat(
+        sender_id,
+        receiver_id,
+    )
+
+    serialized = serialize_message(message)
+
+    event = {
+        "type": "message_updated",
+        "message": serialized,
+    }
+
+    for participant_id in (sender_id, receiver_id):
+        try:
+            await chat_manager.send_to_user(
+                participant_id,
+                event,
+            )
+        except Exception:
+            logging.exception(
+                "Could not send edited message event to user %s",
+                participant_id,
+            )
+
+    return {
+        "success": True,
+        "message": serialized,
+    }
 
 
 # ========================================================
