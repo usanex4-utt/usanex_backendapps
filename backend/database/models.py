@@ -2319,6 +2319,11 @@ class ChatMessage(Base):
         default=0,
         nullable=False,
     )
+    is_edited = Column(
+        Integer,
+        default=0,
+        nullable=False,
+    )
 
     created_at = Column(
         DateTime,
