@@ -87,6 +87,7 @@ from .routes import (
     admin_dashboard,
     admin_nexa,
     notifications,
+    internal_push,
 )
 
 
@@ -381,6 +382,7 @@ app.include_router(admin_auth.router)
 app.include_router(admin_dashboard.router)
 app.include_router(admin_nexa.router)
 app.include_router(notifications.router)
+app.include_router(internal_push.router)
 
 
 # =========================================================
