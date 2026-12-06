@@ -56,6 +56,10 @@ from ..services.cloudinary_service import build_watermarked_video_url
 from ..services.reel_recommendation import get_recommended_reels
 from ..services.redis import session_service
 
+# New imports for thumbnail job + feed cache invalidation
+from ..services.job_producer import enqueue_thumbnail_batch
+from ..services.feed_cache import invalidate_profile_feeds, invalidate_search_feeds
+
 
 # =========================================================
 # ROUTER
@@ -92,7 +96,7 @@ FEED_CACHE_TTL = 30
 FEED_CACHE_PATTERN = "usanex:reels:feed:*"
 
 
-# ========================================================
+# =========================================================
 # CLOUDINARY
 # =========================================================
 
@@ -294,7 +298,7 @@ def _attach_viewer_flags(
     is_following: bool,
     is_reposted: bool = False,
     repost_count: int = 0,
- ) -> dict[str, Any]:
+) -> dict[str, Any]:
     data["liked"] = bool(is_liked)
     data["saved"] = bool(is_saved)
     data["is_reposted"] = bool(is_reposted)
@@ -379,7 +383,6 @@ def enrich_reels_for_viewer(
                 ReelSave.reel_id.in_(reel_ids),
             ).all()
         }
-
 
         reposted_ids = {
           row[0]
@@ -681,9 +684,7 @@ async def get_reels_feed(
     )
 
     reels = enrich_reels_for_viewer(db, reels_db, current_user.id)
-
     next_cursor = offset + len(reels_db) if len(reels_db) == limit else None
-
     response = {
         "success": True,
         "reels": reels,
@@ -703,8 +704,6 @@ async def get_reels_feed(
     return response
 
 
-
-# =========================================================
 
 # =========================================================
 # FOLLOWING USERS REPOSTS FEED
@@ -826,7 +825,6 @@ def get_following_reposts_feed(
         reel_data["reposted_by"] = serialize_user(reposter)
 
         reposts.append(reel_data)
-
     return {
         "success": True,
         "reposts": reposts,
@@ -835,7 +833,6 @@ def get_following_reposts_feed(
         "offset": offset,
     }
     
-
 
 # =========================================================
 # LIST ENDPOINTS
@@ -862,7 +859,6 @@ def get_my_reels(
     )
 
     reels = enrich_reels_for_viewer(db, reels_db, current_user.id)
-
     return {
         "success": True,
         "reels": reels,
@@ -872,8 +868,6 @@ def get_my_reels(
 
 
 # =========================================================
-
-# ======================================================
 # REPOST / UNDO REPOST
 # =========================================================
 
@@ -892,7 +886,6 @@ async def toggle_reel_repost(
 
     if reel is None:
         raise HTTPException(status_code=404, detail="Reel not found")
-
     ensure_reel_access(db, reel, current_user)
 
     try:
@@ -928,7 +921,6 @@ async def toggle_reel_repost(
     ).scalar() or 0
 
     await invalidate_feed_cache()
-
     return {
         "success": True,
         "message": message,
@@ -938,7 +930,6 @@ async def toggle_reel_repost(
     }
     
     
-
 
 # =========================================================
 # USER REELS
@@ -955,7 +946,6 @@ def get_user_reels(
     profile_user = db.query(User).filter(User.user_id == user_id).first()
     if profile_user is None:
         raise HTTPException(status_code=404, detail="User not found")
-
     if not can_view_profile_content(db, current_user, profile_user):
         raise HTTPException(status_code=403, detail=PRIVATE_CONTENT_MESSAGE)
 
@@ -1024,7 +1014,6 @@ def get_user_reposts(
         )
 
     OriginalCreator = aliased(User)
-
     rows = (
         db.query(ReelRepost, Reel, OriginalCreator)
         .join(
@@ -1057,7 +1046,6 @@ def get_user_reposts(
     )
 
     reposts = []
-
     for repost, reel, original_creator in rows:
         reel_data = serialize_reel_for_viewer(
             db,
@@ -1074,7 +1062,6 @@ def get_user_reposts(
         reel_data["reposted_by"] = serialize_user(profile_user)
 
         reposts.append(reel_data)
-
     return {
         "success": True,
         "reposts": reposts,
@@ -1084,7 +1071,6 @@ def get_user_reposts(
         "owner": serialize_user(profile_user),
     }
     
-
 
 @router.get("/me/saved")
 def get_saved_reels(
@@ -1106,7 +1092,7 @@ def get_saved_reels(
       .limit(limit)
       .all()
   )
-     
+    
     reel_ids = [row.reel_id for row in rows]
     reels_db: list[Reel] = []
     if reel_ids:
@@ -1117,7 +1103,6 @@ def get_saved_reels(
         reels_db = [reels_map[rid] for rid in reel_ids if rid in reels_map]
 
     reels = enrich_reels_for_viewer(db, reels_db, current_user.id)
-
     return {"success": True, "reels": reels, "count": len(reels)}
 
 
@@ -1187,7 +1172,6 @@ async def upload_reel(
         cloudinary_public_id = upload_result.get("public_id")
         duration = float(upload_result.get("duration") or 0)
         thumbnail_url = None
-
         if cloudinary_public_id:
             try:
                 thumb = cloudinary.utils.cloudinary_url(
@@ -1239,6 +1223,11 @@ async def upload_reel(
 
         await invalidate_feed_cache()
 
+        # Thumbnail job + profile/search feed cache invalidation
+        await enqueue_thumbnail_batch(reel.id, reel.video_url)
+        await invalidate_profile_feeds(current_user.id)
+        await invalidate_search_feeds()
+
         return {
             "success": True,
             "message": "Reel uploaded successfully",
@@ -1267,6 +1256,7 @@ async def upload_reel(
             await video.close()
         except Exception:
             pass
+
 
 # =========================================================
 # REEL ANALYSIS - READ ONLY ANALYTICS API
@@ -1314,7 +1304,6 @@ def get_reel_analytics(
     }
 
     days = period_days[period]
-
     
     start_time = (
         now - timedelta(days=days)
@@ -1507,7 +1496,6 @@ def get_reel_analytics(
 
     else:
         step = None
-
     if period in ("hour", "24_hours", "weekly", "monthly"):
         while cursor <= end_bucket:
             labels.append(cursor.isoformat())
@@ -1524,10 +1512,8 @@ def get_reel_analytics(
             year = month_index // 12
             month = month_index % 12 + 1
             cursor = datetime(year, month, 1)
-
         elif graph_rows:
             cursor = graph_rows[0].time_bucket
-
         else:
             cursor = None
 
@@ -1541,9 +1527,9 @@ def get_reel_analytics(
                 cursor = cursor.replace(month=cursor.month + 1)
             
             
-
     
 
+    
     return {
         "success": True,
         "period": period,
@@ -1554,9 +1540,6 @@ def get_reel_analytics(
             "values": values,
         },
     }
-
-
-# LIST ENDPOINTS
 
 
 # =========================================================
@@ -1662,7 +1645,6 @@ async def update_my_reel(
 
     if reel is None:
         raise HTTPException(status_code=404, detail="Reel not found")
-
     if reel.user_id != current_user.id:
         raise HTTPException(
             status_code=403,
@@ -1684,11 +1666,9 @@ async def update_my_reel(
         )
 
     allowed_fields = {"caption", "hashtags", "category", "language"}
-
     for field, value in updates.items():
         if field not in allowed_fields:
             continue
-
         if field == "caption":
             value = normalize_optional_text(value, MAX_CAPTION_LENGTH)
         elif field == "hashtags":
@@ -1699,9 +1679,7 @@ async def update_my_reel(
             value = normalize_optional_text(value, 50)
 
         setattr(reel, field, value)
-
     reel.updated_at = utc_now()
-
     try:
         db.commit()
         db.refresh(reel)
@@ -1713,7 +1691,6 @@ async def update_my_reel(
         )
 
     await invalidate_feed_cache()
-
     return {
         "success": True,
         "message": "Reel updated successfully",
@@ -1744,7 +1721,6 @@ async def update_reel_download_preference(
 
     if reel is None:
         raise HTTPException(status_code=404, detail="Reel not found")
-
     if reel.user_id != current_user.id:
         raise HTTPException(
             status_code=403,
@@ -1771,7 +1747,6 @@ async def update_reel_download_preference(
         )
 
     await invalidate_feed_cache()
-
     return {
         "success": True,
         "reel_id": reel.id,
@@ -1792,7 +1767,6 @@ async def like_reel(
     reel = db.query(Reel).filter(Reel.id == reel_id).with_for_update().first()
     if reel is None:
         raise HTTPException(status_code=404, detail="Reel not found")
-
     ensure_reel_access(db, reel, current_user)
 
     existing = db.query(ReelLike).filter(
@@ -1819,7 +1793,6 @@ async def like_reel(
     )
 
     db.commit()
-
     await invalidate_user_feed_cache(current_user.id)
 
     return {
@@ -1838,7 +1811,6 @@ async def unlike_reel(
     reel = db.query(Reel).filter(Reel.id == reel_id).with_for_update().first()
     if reel is None:
         raise HTTPException(status_code=404, detail="Reel not found")
-
     ensure_reel_access(db, reel, current_user)
 
     existing = db.query(ReelLike).filter(
@@ -1855,9 +1827,7 @@ async def unlike_reel(
         )
 
         db.commit()
-
         await invalidate_user_feed_cache(current_user.id)
-
     return {
         "success": True,
         "liked": False,
@@ -1878,7 +1848,6 @@ def reel_like_status(
         ReelLike.user_id == current_user.id,
         ReelLike.reel_id == reel_id,
     ).first() is not None
-
     return {
         "success": True,
         "liked": liked,
@@ -1914,7 +1883,6 @@ async def save_reel(
     db.commit()
 
     await invalidate_user_feed_cache(current_user.id)
-
     return {
         "success": True,
         "saved": True,
@@ -1947,7 +1915,6 @@ async def unsave_reel(
     db.commit()
 
     await invalidate_user_feed_cache(current_user.id)
-
     return {
         "success": True,
         "saved": False,
@@ -1993,7 +1960,6 @@ async def download_reel(
         public_id = getattr(reel, "cloudinary_public_id", None)
         if not public_id:
             raise HTTPException(status_code=400, detail="Reel has no Cloudinary asset")
-
         # Reel ke owner ka username nikaalein
         
         owner = db.query(User).filter(User.id == reel.user_id).first()
@@ -2036,6 +2002,8 @@ async def download_reel(
         import traceback
         traceback.print_exc() # Terminal mein error print karega
         raise HTTPException(status_code=500, detail=f"Server error: {str(e)}")
+
+
 # =========================================================
 # SHARE
 # =========================================================
@@ -2051,7 +2019,6 @@ def share_reel(
     ensure_reel_access(db, reel, current_user)
 
     share_type = payload.share_type.strip() if payload.share_type else None
-
     db.add(ReelShare(
         user_id=current_user.id,
         reel_id=reel_id,
@@ -2136,7 +2103,6 @@ def _set_reel_interest(
         not_interested=(not interested_choice),
     )
     db.commit()
-
     return {
         "success": True,
         "interested": interested_choice,
@@ -2183,7 +2149,6 @@ def add_comment(
     content = payload.content.strip()
     if not content:
         raise HTTPException(status_code=400, detail="Comment cannot be empty")
-
     if payload.parent_comment_id is not None:
         parent = db.query(ReelComment).filter(
             ReelComment.id == payload.parent_comment_id,
@@ -2192,7 +2157,6 @@ def add_comment(
         ).first()
         if parent is None:
             raise HTTPException(status_code=404, detail="Parent comment not found")
-
     comment = ReelComment(
         user_id=current_user.id,
         reel_id=reel_id,
@@ -2289,7 +2253,6 @@ def toggle_comment_like(
     ).first()
     if comment is None:
         raise HTTPException(status_code=404, detail="Comment not found")
-
     reel = get_reel_or_404(db, comment.reel_id)
     ensure_reel_access(db, reel, current_user)
 
@@ -2346,7 +2309,6 @@ def delete_comment(
         db, user_id=current_user.id, reel=reel, event_type="comment_delete",
     )
     db.commit()
-
     return {
         "success": True,
         "message": "Comment deleted successfully",
@@ -2373,9 +2335,7 @@ def report_reel(
     reason = payload.reason.strip()
     if not reason:
         raise HTTPException(status_code=400, detail="Report reason is required")
-
     description = payload.description.strip() if payload.description else None
-
     report = ReelReport(
         user_id=current_user.id,
         reel_id=reel_id,
@@ -2412,7 +2372,6 @@ async def delete_my_reel(
 
     if reel is None:
         raise HTTPException(status_code=404, detail="Reel not found")
-
     if (
         reel.status in {"deleting", "deleted"}
         or reel.visibility in {"deleting", "deleted"}
@@ -2473,7 +2432,6 @@ async def delete_my_reel(
 
         if result_status == "ok":
             pass
-
         elif result_status == "not found":
             try:
                 cloudinary.api.resource(
@@ -2540,6 +2498,10 @@ async def delete_my_reel(
 
     await invalidate_feed_cache()
 
+    # Profile + search feed cache invalidation after successful delete
+    await invalidate_profile_feeds(current_user.id)
+    await invalidate_search_feeds()
+
     return {
         "success": True,
         "message": "Reel permanently deleted",
@@ -2547,7 +2509,6 @@ async def delete_my_reel(
         "record_preserved": True,
     }
     
-
     
 
 
@@ -2569,7 +2530,6 @@ def reel_status(
         ReelSave.user_id == current_user.id,
         ReelSave.reel_id == reel_id,
     ).first() is not None
-
     liked = db.query(ReelLike.id).filter(
         ReelLike.user_id == current_user.id,
         ReelLike.reel_id == reel_id,
