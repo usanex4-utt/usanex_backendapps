@@ -1,18 +1,3 @@
-
-# =========================================================
-# USANEX - APPLICATION CONFIGURATION
-# backend/config.py
-#
-# Features:
-# - Environment variable management
-# - Upstash Redis TLS validation
-# - Database configuration
-# - Session configuration
-# - Cloudinary configuration
-# - Gemini / RAG configuration
-# - File upload configuration
-# =========================================================
-
 import os
 import logging
 from pathlib import Path
@@ -31,7 +16,6 @@ BASE_DIR = Path(__file__).resolve().parents[1]
 
 ENV_FILE = BASE_DIR / ".env"
 
-# Load project root .env
 load_dotenv(
     dotenv_path=ENV_FILE,
     override=False,
@@ -63,7 +47,7 @@ class Settings:
         self.environment = os.getenv(
             "ENVIRONMENT",
             "development"
-        )
+        ).strip().lower()
 
         self.secret_key = os.getenv(
             "SECRET_KEY",
@@ -129,7 +113,7 @@ class Settings:
         )
 
         # -------------------------------------------------
-        # UPSTASH REDIS SETTINGS
+        # REDIS SETTINGS
         # -------------------------------------------------
 
         self.redis_url = os.getenv(
@@ -207,46 +191,120 @@ class Settings:
 
             return
 
-        # Upstash requires TLS.
-        if not self.redis_url.startswith("rediss://"):
-
-            raise ValueError(
-                "Invalid REDIS_URL scheme. "
-                "Upstash Redis requires rediss://. "
-                "Do not use redis:// or localhost."
-            )
-
         try:
 
             parsed = urlsplit(self.redis_url)
 
-            if not parsed.hostname:
+            scheme = parsed.scheme.lower()
+            hostname = parsed.hostname
+            port = parsed.port
+
+            # -------------------------------------------------
+            # VALID SCHEMES
+            # -------------------------------------------------
+
+            if scheme not in ("redis", "rediss"):
+
+                raise ValueError(
+                    "Redis URL must use redis:// or rediss://."
+                )
+
+            if not hostname:
 
                 raise ValueError(
                     "Redis hostname is missing."
                 )
 
-            if parsed.port != 6379:
+            # -------------------------------------------------
+            # DEVELOPMENT ENVIRONMENT
+            # -------------------------------------------------
+
+            if self.environment in (
+                "development",
+                "dev",
+                "local",
+            ):
+
+                # Local Redis without TLS is allowed.
+                if scheme == "redis":
+
+                    allowed_hosts = (
+                        "localhost",
+                        "127.0.0.1",
+                        "::1",
+                    )
+
+                    if hostname.lower() not in allowed_hosts:
+
+                        raise ValueError(
+                            "Non-TLS Redis is allowed only "
+                            "for localhost in development."
+                        )
+
+                    if port not in (None, 6379):
+
+                        raise ValueError(
+                            "Local Redis must use port 6379."
+                        )
+
+                # TLS Redis is also allowed in development.
+                elif scheme == "rediss":
+
+                    if port not in (None, 6379):
+
+                        raise ValueError(
+                            "Redis TLS must use port 6379."
+                        )
+
+                    if not parsed.password:
+
+                        raise ValueError(
+                            "Redis password is missing."
+                        )
+
+            # -------------------------------------------------
+            # PRODUCTION ENVIRONMENT
+            # -------------------------------------------------
+
+            elif self.environment == "production":
+
+                if scheme != "rediss":
+
+                    raise ValueError(
+                        "Production requires Upstash Redis TLS. "
+                        "Use a rediss:// URL, not redis://."
+                    )
+
+                if port != 6379:
+
+                    raise ValueError(
+                        "Production Upstash Redis must use port 6379."
+                    )
+
+                if not parsed.password:
+
+                    raise ValueError(
+                        "Production Redis password is missing."
+                    )
+
+            else:
 
                 raise ValueError(
-                    "Upstash Redis URL must use port 6379."
-                )
-
-            if not parsed.password:
-
-                raise ValueError(
-                    "Redis password is missing."
+                    f"Unsupported ENVIRONMENT: {self.environment}"
                 )
 
         except ValueError as exc:
 
             raise ValueError(
-                f"Invalid Upstash Redis configuration: {exc}"
+                f"Invalid REDIS_URL configuration: {exc}"
             ) from exc
 
         logger.info(
-            "Upstash Redis TLS configuration validated. Host: %s",
-            parsed.hostname
+            "Redis configuration validated. "
+            "Environment: %s | Scheme: %s | Host: %s",
+            self.environment,
+            scheme,
+            hostname
         )
 
     # =====================================================

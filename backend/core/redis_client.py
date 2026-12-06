@@ -1,17 +1,3 @@
-
-# =========================================================
-# USANEX - UPSTASH REDIS CLIENT
-# backend/core/redis_client.py
-#
-# Features:
-# - Upstash TLS (rediss://)
-# - Connection validation
-# - Redis ping health check
-# - Graceful failure handling
-# - Automatic connection management
-# - Safe shutdown
-# =========================================================
-
 import logging
 from typing import Optional
 from urllib.parse import urlsplit
@@ -41,7 +27,7 @@ def get_redis_url() -> str:
     if not redis_url:
         raise RuntimeError(
             "REDIS_URL is missing. "
-            "Configure your Upstash Redis URL in .env"
+            "Configure REDIS_URL in your .env file."
         )
 
     redis_url = str(redis_url).strip()
@@ -49,21 +35,83 @@ def get_redis_url() -> str:
     if not redis_url:
         raise RuntimeError("REDIS_URL is empty")
 
-    # Upstash requires TLS.
-    if not redis_url.startswith("rediss://"):
-        raise RuntimeError(
-            "Invalid Redis URL scheme. "
-            "Upstash requires rediss://, not redis://"
-        )
+    environment = str(
+        getattr(settings, "environment", "development")
+    ).strip().lower()
 
     try:
         parsed = urlsplit(redis_url)
 
+        scheme = parsed.scheme.lower()
+
+        if scheme not in ("redis", "rediss"):
+            raise ValueError(
+                "Unsupported Redis URL scheme. "
+                "Use redis:// or rediss://"
+            )
+
         if not parsed.hostname:
             raise ValueError("Redis hostname is missing")
 
-        if not parsed.port:
+        if parsed.port is None:
             raise ValueError("Redis port is missing")
+
+        if parsed.port < 1 or parsed.port > 65535:
+            raise ValueError("Redis port is invalid")
+
+        # -------------------------------------------------
+        # DEVELOPMENT VALIDATION
+        # -------------------------------------------------
+
+        if environment in ("development", "dev", "local"):
+
+            if scheme == "redis":
+                allowed_hosts = (
+                    "localhost",
+                    "127.0.0.1",
+                    "::1",
+                )
+
+                if parsed.hostname.lower() not in allowed_hosts:
+                    raise ValueError(
+                        "Development redis:// connections "
+                        "are allowed only for localhost."
+                    )
+
+            logger.info(
+                "Development Redis configuration validated."
+            )
+
+        # -------------------------------------------------
+        # PRODUCTION VALIDATION
+        # -------------------------------------------------
+
+        elif environment == "production":
+
+            if scheme != "rediss":
+                raise ValueError(
+                    "Production requires rediss:// TLS. "
+                    "Do not use redis:// in production."
+                )
+
+            if parsed.port != 6379:
+                raise ValueError(
+                    "Upstash Redis must use port 6379."
+                )
+
+            if not parsed.password:
+                raise ValueError(
+                    "Redis password is missing."
+                )
+
+            logger.info(
+                "Production Redis TLS configuration validated."
+            )
+
+        else:
+            raise ValueError(
+                f"Unsupported ENVIRONMENT: {environment}"
+            )
 
     except ValueError as exc:
         raise RuntimeError(
@@ -87,8 +135,16 @@ def init_redis() -> aioredis.Redis:
 
     redis_url = get_redis_url()
 
+    environment = str(
+        getattr(settings, "environment", "development")
+    ).strip().lower()
+
+    scheme = urlsplit(redis_url).scheme.lower()
+
     logger.info(
-        "Initializing Upstash Redis TLS connection..."
+        "Initializing Redis connection: environment=%s scheme=%s",
+        environment,
+        scheme,
     )
 
     try:
@@ -112,11 +168,10 @@ def init_redis() -> aioredis.Redis:
 
             # TCP settings
             socket_keepalive=True,
-
         )
 
         logger.info(
-            "Upstash Redis client initialized successfully"
+            "Redis client initialized successfully."
         )
 
         return _redis
@@ -124,7 +179,7 @@ def init_redis() -> aioredis.Redis:
     except Exception:
 
         logger.exception(
-            "Failed to initialize Upstash Redis client"
+            "Failed to initialize Redis client."
         )
 
         _redis = None
@@ -139,7 +194,6 @@ def init_redis() -> aioredis.Redis:
 def get_redis() -> aioredis.Redis:
 
     if _redis is None:
-
         raise RuntimeError(
             "Redis client is not initialized. "
             "Call init_redis() first."
@@ -161,24 +215,18 @@ async def ping_redis() -> bool:
         result = await client.ping()
 
         if result:
-
-            logger.info(
-                "Upstash Redis PING successful"
-            )
-
+            logger.info("Redis PING successful.")
             return True
 
-        logger.warning(
-            "Upstash Redis PING returned False"
-        )
+        logger.warning("Redis PING returned False.")
 
         return False
 
     except (RedisError, RuntimeError) as exc:
 
         logger.error(
-            "Upstash Redis ping failed: %s",
-            exc
+            "Redis ping failed: %s",
+            exc,
         )
 
         return False
@@ -186,7 +234,7 @@ async def ping_redis() -> bool:
     except Exception:
 
         logger.exception(
-            "Unexpected Redis health check error"
+            "Unexpected Redis health check error."
         )
 
         return False
@@ -231,13 +279,13 @@ async def close_redis() -> None:
         await client.aclose()
 
         logger.info(
-            "Upstash Redis connection closed successfully"
+            "Redis connection closed successfully."
         )
 
     except Exception:
 
         logger.exception(
-            "Redis shutdown error"
+            "Redis shutdown error."
         )
 
     finally:
@@ -263,5 +311,5 @@ async def reset_redis() -> None:
     await close_redis()
 
     logger.info(
-        "Redis client reset completed"
+        "Redis client reset completed."
     )

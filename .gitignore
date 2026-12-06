@@ -14,6 +14,11 @@ ENV/
 .env.*
 !.env.example
 
+# Firebase service account credentials
+firebase-service-account.json
+*-firebase-adminsdk-*.json
+backend/firebase-service-account.json
+
 # Python cache files
 __pycache__/
 *.py[cod]
@@ -50,7 +55,14 @@ htmlcov/
 .idea/
 *.swp
 *.swo
+
+# ==========================================
+# OS FILES
+# ==========================================
+
 .DS_Store
+Thumbs.db
+Desktop.ini
 
 # ==========================================
 # UPLOADS / USER GENERATED FILES
@@ -86,45 +98,17 @@ yarn-debug.log*
 pnpm-debug.log*
 
 # ==========================================
-# BUILD OUTPUTS
+# FRONTEND BUILD OUTPUTS
 # ==========================================
 
 .next/
 out/
 web-build/
-dist/
-build/
 
 # ==========================================
-# OS FILES
+# LOCAL ENVIRONMENT / TEMPORARY FILES
 # ==========================================
 
-Thumbs.db
-Desktop.ini
-.DS_Store
-
-.venv/
-.venv/
-
-.venv/
-
-.venv/
-
-__pycache__/
-*.py[cod]
-.venv/
-# .gitignore
-firebase-service-account.json
-*.json
-!package.json
-!app.json
-# backend/.gitignore ya project root .gitignore
-firebase-service-account.json
-*-firebase-adminsdk-*.json
-.venv/
-
-.venv/
-backend/firebase-service-account.json
-/.venv/
-/.venv/**
-/backend/firebase-service-account.json
+*.tmp
+*.temp
+*.bak
