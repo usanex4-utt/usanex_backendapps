@@ -904,7 +904,13 @@ async def audience_users(
 ):
 
     user = await get_authenticated_user(request, db)
+    cached = await _cache_get(
+        "storyrow",
+        user.user_id,
+    )
 
+    if cached is not None:
+        return cached
     try:
         rows = db.execute(
             text("""
