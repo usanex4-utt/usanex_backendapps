@@ -1,4 +1,3 @@
-
 # backend/routes/moment.py
 
 import json
@@ -54,24 +53,6 @@ async def _cache_set(surface: str, user_id: str, payload: dict):
             exc_info=True,
         )
 
-async def _cache_get(surface: str, user_id: str):
-    """
-    Cache reads must never break the API response.
-    """
-    try:
-        from ..services.moment_cache import get_cache
-
-        return await get_cache(surface, str(user_id))
-
-    except Exception:
-        logger.warning(
-            "Moment cache get failed: surface=%s user=%s",
-            surface,
-            user_id,
-            exc_info=True,
-        )
-        return None
-
 
 async def _cache_get(surface: str, user_id: str):
     """
@@ -81,7 +62,6 @@ async def _cache_get(surface: str, user_id: str):
         from ..services.moment_cache import get_cache
 
         return await get_cache(surface, str(user_id))
-
     except Exception:
         logger.warning(
             "Moment cache get failed: surface=%s user=%s",
@@ -90,6 +70,7 @@ async def _cache_get(surface: str, user_id: str):
             exc_info=True,
         )
         return None
+
 
 async def _invalidate_viewer_cache(user_id: str):
     """
@@ -243,6 +224,61 @@ def _signed(
             exc_info=True,
         )
         return None
+
+
+
+def _signed_many(paths, expires: int = 3600):
+    """Generate signed URLs for multiple Supabase storage paths."""
+
+    result = {}
+
+    unique_paths = list(dict.fromkeys(
+        path for path in paths
+        if isinstance(path, str) and path
+    ))
+
+    sb_paths = []
+
+    for path in unique_paths:
+        if path.startswith(("http://", "https://", "/")):
+            result[path] = path
+        else:
+            sb_paths.append(path)
+
+    if not sb_paths:
+        return result
+
+    try:
+        sb = get_supabase_client()
+
+        items = sb.storage.from_("nex-moments").create_signed_urls(
+            sb_paths,
+            expires,
+        )
+
+        for item in items:
+            path = item.get("path")
+            signed_url = (
+                item.get("signedURL")
+                or item.get("signedUrl")
+                or item.get("signed_url")
+            )
+
+            if path and signed_url and not item.get("error"):
+                result[path] = signed_url
+
+    except Exception:
+        logger.warning(
+            "Batch signed URL generation failed",
+            exc_info=True,
+        )
+
+    # Fallback for missing or failed URLs
+    for path in sb_paths:
+        if path not in result:
+            result[path] = _signed(path, expires)
+
+    return result
 
 
 def _norm_ids(ids):
@@ -706,6 +742,12 @@ def _serialize_moments_bulk(db: Session, rows, viewer):
         for item in stats_rows
     }
 
+    # Generate signed URLs in one batch
+    signed_urls = _signed_many([
+        row["media_url"]
+        for row in rows
+    ])
+
     output = []
 
     for row in rows:
@@ -720,13 +762,22 @@ def _serialize_moments_bulk(db: Session, rows, viewer):
             except Exception:
                 metadata = {}
 
+        media_url = row["media_url"]
+
+        if media_url and media_url.startswith(
+            ("http://", "https://", "/")
+        ):
+            signed_media_url = media_url
+        else:
+            signed_media_url = signed_urls.get(media_url)
+
         output.append({
             "id": moment_id,
             "user_id": row["user_id"],
             "moment_type": row["moment_type"],
             "caption": row["caption"],
-            "media_url": row["media_url"],
-            "signed_media_url": _signed(row["media_url"]),
+            "media_url": media_url,
+            "signed_media_url": signed_media_url,
             "audience": row["audience"],
             "moment_scope": row["moment_scope"],
             "moderation_status": row["moderation_status"],
@@ -734,27 +785,31 @@ def _serialize_moments_bulk(db: Session, rows, viewer):
 
             "created_at": (
                 row["created_at"].isoformat()
-                if row["created_at"] else None
+                if row["created_at"]
+                else None
             ),
 
             "expires_at": (
                 row["expires_at"].isoformat()
-                if row["expires_at"] else None
+                if row["expires_at"]
+                else None
             ),
 
             "is_mine": row["user_id"] == viewer,
-            "viewed": bool(counts and counts["viewed"]),
-
-            "views_count": int(counts["views"]) if counts else 0,
-            "reactions_count": int(counts["reactions"]) if counts else 0,
-            "comments_count": int(counts["comments"]) if counts else 0,
+            "viewed": bool(counts["viewed"]) if counts else False,
+            "views_count": counts["views"] if counts else 0,
+            "reactions_count": counts["reactions"] if counts else 0,
+            "comments_count": counts["comments"] if counts else 0,
 
             "my_reaction": (
-                counts["my_reaction"] if counts else None
+                counts["my_reaction"]
+                if counts
+                else None
             ),
         })
 
     return output
+
 
 def _detect_mime(data: bytes):
 
@@ -990,7 +1045,7 @@ def diag(db: Session = Depends(get_db)):
             ),
         }
 
-    except Exception as exc:
+    except Exception:
         logger.exception("Moment diagnostic failed")
 
         raise HTTPException(
@@ -1478,13 +1533,13 @@ async def upload_moment(
 # FEED
 # =========================================================
 
+
 @router.get("/feed")
 async def feed(
     request: Request,
     limit: int = 50,
     db: Session = Depends(get_db),
 ):
-
     user = await get_authenticated_user(request, db)
 
     if limit < 1 or limit > 100:
@@ -1493,31 +1548,33 @@ async def feed(
             detail="Limit 1-100",
         )
 
+    # Check Redis cache first
+    cache_key = f"feed:{limit}"
+    cached = await _cache_get(cache_key, user.user_id)
+
+    if cached is not None:
+        return cached
+
     try:
         rows = db.execute(
             text("""
                 SELECT *
                 FROM nex_moments
-
                 WHERE expires_at > NOW()
                   AND archived_at IS NULL
                   AND deleted_at IS NULL
                   AND moderation_status = 'active'
-
                   AND (
                     user_id = :v
-
                     OR (
                         moment_scope = 'normal'
                         AND can_view_normal_moment(id, :v)
                     )
-
                     OR (
                         moment_scope = 'couple'
                         AND can_view_couple_moment(id, :v)
                     )
                   )
-
                 ORDER BY created_at DESC
                 LIMIT :l
             """),
@@ -1530,14 +1587,15 @@ async def feed(
         result = {
             "success": True,
             "count": len(rows),
-            "moments": [
-                _serialize_moment(db, row, user.user_id)
-                for row in rows
-            ],
+            "moments": _serialize_moments_bulk(
+                db,
+                rows,
+                user.user_id,
+            ),
         }
 
         await _cache_set(
-            "feed",
+            cache_key,
             user.user_id,
             result,
         )
@@ -1546,7 +1604,6 @@ async def feed(
 
     except Exception:
         logger.exception("Moment feed failed")
-
         raise HTTPException(
             status_code=500,
             detail="Unable to fetch moments",
@@ -1556,9 +1613,6 @@ async def feed(
 # =========================================================
 # STORY ROW
 # =========================================================
-
-
-
 
 @router.get("/story-row")
 async def story_row(
@@ -3288,4 +3342,3 @@ async def report_moment(
             status_code=500,
             detail="Report submission failed",
         )
-
