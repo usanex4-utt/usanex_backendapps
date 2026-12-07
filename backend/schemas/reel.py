@@ -4,7 +4,43 @@ from typing import Optional, List
 from pydantic import Field
 
 from .common import BaseSchema
-
+def serialize_reel_for_feed(reel) -> dict:
+    return {
+        "id": reel.id,
+        "user_id": reel.user_id,
+        "video_url": reel.video_url,
+        "thumbnail_url": reel.thumbnail_url,
+        "cloudinary_public_id": getattr(reel, "cloudinary_public_id", None),
+        "duration": float(reel.duration or 0),
+        "file_size": int(getattr(reel, "file_size", 0) or 0),
+        "caption": reel.caption,
+        "hashtags": reel.hashtags,
+        "language": reel.language,
+        "category": reel.category,
+        "visibility": reel.visibility,
+        "status": reel.status,
+        "views_count": int(reel.views_count or 0),
+        "unique_views_count": int(reel.unique_views_count or 0),
+        "completed_views_count": int(reel.completed_views_count or 0),
+        "replay_count": int(reel.replay_count or 0),
+        "share_count": int(reel.share_count or 0),
+        "save_count": int(reel.save_count or 0),
+        "disable_download": bool(getattr(reel, "disable_download", False)),
+        "download_count": int(reel.download_count or 0),
+        "comment_count": int(reel.comment_count or 0),
+        "likes_count": int(getattr(reel, "likes_count", 0) or 0),
+        "interested_count": int(reel.interested_count or 0),
+        "not_interested_count": int(reel.not_interested_count or 0),
+        "two_star_count": int(getattr(reel, "two_star_count", 0) or 0),
+        "three_star_count": int(getattr(reel, "three_star_count", 0) or 0),
+        "ai_processed": bool(reel.ai_processed),
+        "ai_processing_status": getattr(reel, "ai_processing_status", None),
+        "ai_category": reel.ai_category,
+        "ai_confidence": getattr(reel, "ai_confidence", None),
+        "is_safe": bool(reel.is_safe),
+        "created_at": reel.created_at.isoformat() if reel.created_at else None,
+        "updated_at": reel.updated_at.isoformat() if reel.updated_at else None,
+    }
 
 class ReelCreate(BaseSchema):
     video_url: str
