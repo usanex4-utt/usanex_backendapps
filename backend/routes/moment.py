@@ -73,6 +73,24 @@ async def _cache_get(surface: str, user_id: str):
         return None
 
 
+async def _cache_get(surface: str, user_id: str):
+    """
+    Cache reads must never break the API response.
+    """
+    try:
+        from ..services.moment_cache import get_cache
+
+        return await get_cache(surface, str(user_id))
+
+    except Exception:
+        logger.warning(
+            "Moment cache get failed: surface=%s user=%s",
+            surface,
+            user_id,
+            exc_info=True,
+        )
+        return None
+
 async def _invalidate_viewer_cache(user_id: str):
     """
     Invalidate a viewer's story row and feed after viewing a moment.
@@ -629,6 +647,115 @@ def _serialize_moment(
     }
 
 
+def _serialize_moments_bulk(db: Session, rows, viewer):
+    if not rows:
+        return []
+
+    moment_ids = [row["id"] for row in rows]
+
+    stats_rows = db.execute(
+        text("""
+            SELECT
+                m.id AS moment_id,
+
+                (
+                    SELECT COUNT(*)
+                    FROM nex_moment_views v
+                    WHERE v.moment_id = m.id
+                ) AS views,
+
+                (
+                    SELECT COUNT(*)
+                    FROM nex_moment_reactions r
+                    WHERE r.moment_id = m.id
+                ) AS reactions,
+
+                (
+                    SELECT COUNT(*)
+                    FROM nex_moment_comments c
+                    WHERE c.moment_id = m.id
+                      AND c.is_deleted = FALSE
+                ) AS comments,
+
+                (
+                    SELECT r.reaction
+                    FROM nex_moment_reactions r
+                    WHERE r.moment_id = m.id
+                      AND r.user_id = :viewer
+                    LIMIT 1
+                ) AS my_reaction,
+
+                EXISTS (
+                    SELECT 1
+                    FROM nex_moment_views v
+                    WHERE v.moment_id = m.id
+                      AND v.viewer_user_id = :viewer
+                ) AS viewed
+
+            FROM nex_moments m
+            WHERE m.id = ANY(:moment_ids)
+        """),
+        {
+            "moment_ids": moment_ids,
+            "viewer": viewer,
+        },
+    ).mappings().all()
+
+    stats = {
+        item["moment_id"]: item
+        for item in stats_rows
+    }
+
+    output = []
+
+    for row in rows:
+        moment_id = row["id"]
+        counts = stats.get(moment_id)
+
+        metadata = row["metadata"] or {}
+
+        if isinstance(metadata, str):
+            try:
+                metadata = json.loads(metadata)
+            except Exception:
+                metadata = {}
+
+        output.append({
+            "id": moment_id,
+            "user_id": row["user_id"],
+            "moment_type": row["moment_type"],
+            "caption": row["caption"],
+            "media_url": row["media_url"],
+            "signed_media_url": _signed(row["media_url"]),
+            "audience": row["audience"],
+            "moment_scope": row["moment_scope"],
+            "moderation_status": row["moderation_status"],
+            "metadata": metadata,
+
+            "created_at": (
+                row["created_at"].isoformat()
+                if row["created_at"] else None
+            ),
+
+            "expires_at": (
+                row["expires_at"].isoformat()
+                if row["expires_at"] else None
+            ),
+
+            "is_mine": row["user_id"] == viewer,
+            "viewed": bool(counts and counts["viewed"]),
+
+            "views_count": int(counts["views"]) if counts else 0,
+            "reactions_count": int(counts["reactions"]) if counts else 0,
+            "comments_count": int(counts["comments"]) if counts else 0,
+
+            "my_reaction": (
+                counts["my_reaction"] if counts else None
+            ),
+        })
+
+    return output
+
 def _detect_mime(data: bytes):
 
     if data.startswith(b"\xff\xd8\xff"):
@@ -904,13 +1031,6 @@ async def audience_users(
 ):
 
     user = await get_authenticated_user(request, db)
-    cached = await _cache_get(
-        "storyrow",
-        user.user_id,
-    )
-
-    if cached is not None:
-        return cached
     try:
         rows = db.execute(
             text("""
@@ -1437,55 +1557,62 @@ async def feed(
 # STORY ROW
 # =========================================================
 
+
+
+
 @router.get("/story-row")
 async def story_row(
     request: Request,
     db: Session = Depends(get_db),
 ):
-
     user = await get_authenticated_user(request, db)
 
+    # 1. Check Redis cache first
+    cached = await _cache_get("storyrow", user.user_id)
+
+    if cached is not None:
+        return cached
+
     try:
+        # 2. Fetch active and visible moments
         rows = db.execute(
             text("""
                 SELECT *
                 FROM nex_moments
-
                 WHERE expires_at > NOW()
                   AND archived_at IS NULL
                   AND deleted_at IS NULL
                   AND moderation_status = 'active'
-
                   AND (
                     user_id = :v
-
                     OR (
                         moment_scope = 'normal'
                         AND can_view_normal_moment(id, :v)
                     )
                   )
-
                 ORDER BY created_at ASC
             """),
             {"v": user.user_id},
         ).mappings().all()
 
+        # 3. Serialize all moments using bulk query
+        serialized_moments = _serialize_moments_bulk(
+            db,
+            rows,
+            user.user_id,
+        )
+
+        # 4. Group moments by creator
         grouped = {}
 
-        for row in rows:
+        for moment in serialized_moments:
             grouped.setdefault(
-                row["user_id"],
+                moment["user_id"],
                 [],
-            ).append(
-                _serialize_moment(
-                    db,
-                    row,
-                    user.user_id,
-                )
-            )
+            ).append(moment)
 
+        # 5. Fetch all creator profiles in one query
         user_ids = list(grouped.keys())
-
         creators = {}
 
         if user_ids:
@@ -1507,10 +1634,10 @@ async def story_row(
                 for creator in creator_rows
             }
 
+        # 6. Build response
         output = []
 
         for uid, moments in grouped.items():
-
             creator = creators.get(
                 uid,
                 {"user_id": uid},
@@ -1529,6 +1656,7 @@ async def story_row(
                 "moments": moments,
             })
 
+        # 7. Sort: own story first, then unviewed stories
         output.sort(
             key=lambda group: (
                 not group["is_mine"],
@@ -1536,11 +1664,13 @@ async def story_row(
             )
         )
 
+        # 8. Prepare final response
         result = {
             "success": True,
             "groups": output,
         }
 
+        # 9. Save response in Redis
         await _cache_set(
             "storyrow",
             user.user_id,
@@ -3158,3 +3288,4 @@ async def report_moment(
             status_code=500,
             detail="Report submission failed",
         )
+

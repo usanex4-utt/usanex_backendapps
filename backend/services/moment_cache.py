@@ -32,6 +32,10 @@ async def get_cache(surface: str, ident: str):
         logger.warning("moment_cache get failed: %s", e)
         return None
 
+
+
+
+
 async def set_cache(surface: str, ident: str, payload: dict):
     try:
         await get_redis().set(
@@ -64,3 +68,5 @@ async def invalidate_author_moments(author_uid: str):
             await r.delete(k)
     except Exception as e:
         logger.warning("moment invalidate failed: %s", e)
+
+
