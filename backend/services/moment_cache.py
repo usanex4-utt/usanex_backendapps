@@ -15,6 +15,23 @@ TTL = {
 def cache_key(surface: str, ident: str) -> str:
     return f"usanex:cache:moments:{surface}:{ident}"
 
+
+
+async def get_cache(surface: str, ident: str):
+    try:
+        value = await get_redis().get(
+            cache_key(surface, ident)
+        )
+
+        if value is None:
+            return None
+
+        return json.loads(value)
+
+    except Exception as e:
+        logger.warning("moment_cache get failed: %s", e)
+        return None
+
 async def set_cache(surface: str, ident: str, payload: dict):
     try:
         await get_redis().set(
