@@ -54,6 +54,24 @@ async def _cache_set(surface: str, user_id: str, payload: dict):
             exc_info=True,
         )
 
+async def _cache_get(surface: str, user_id: str):
+    """
+    Cache reads must never break the API response.
+    """
+    try:
+        from ..services.moment_cache import get_cache
+
+        return await get_cache(surface, str(user_id))
+
+    except Exception:
+        logger.warning(
+            "Moment cache get failed: surface=%s user=%s",
+            surface,
+            user_id,
+            exc_info=True,
+        )
+        return None
+
 
 async def _invalidate_viewer_cache(user_id: str):
     """
