@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 import uuid
@@ -64,6 +65,8 @@ from ..services.feed_cache import invalidate_profile_feeds, invalidate_search_fe
 # =========================================================
 # ROUTER
 # =========================================================
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/reels", tags=["Reels"])
 
@@ -1242,6 +1245,7 @@ async def upload_reel(
             delete_cloudinary_video(cloudinary_public_id)
         raise
     except Exception as exc:
+        logger.exception("Reel upload failed with unexpected error")
         db.rollback()
         if cloudinary_public_id:
             delete_cloudinary_video(cloudinary_public_id)
