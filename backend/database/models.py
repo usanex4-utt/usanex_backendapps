@@ -766,6 +766,12 @@ class Reel(Base):
         nullable=True,
     )
 
+    thumbnail_file_key = Column(
+    String(500),
+    nullable=True,
+    index=True,
+    )
+
     duration = Column(
         Float,
         nullable=False,
@@ -1474,6 +1480,30 @@ class ReelDownload(Base):
         default=utcnow,
     )
 
+    status = Column(
+        String(30),
+        nullable=False,
+        default="pending",
+        server_default="pending",
+        index=True,
+    )
+
+    download_url = Column(
+        String(1000),
+        nullable=True,
+    )
+
+    uploadthing_file_key = Column(
+        String(500),
+        nullable=True,
+        index=True,
+    )
+
+    error = Column(
+        Text,
+        nullable=True,
+    )
+
     __table_args__ = (
         Index(
             "ix_reel_downloads_reel_created",
@@ -1486,6 +1516,7 @@ class ReelDownload(Base):
             "created_at",
         ),
     )
+
 
 
 # =========================================================

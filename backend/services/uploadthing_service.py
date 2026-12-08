@@ -142,32 +142,57 @@ async def upload_media(file, filename, content_type):
     }
 
 
-async def delete_media(file_key):
-    """Delete uploaded media from UploadThing."""
+async def delete_media_batch(file_keys):
+    """Delete multiple files from UploadThing."""
 
     _, api_key = _get_uploadthing_config()
 
-    if not file_key:
-        return False
+    # Remove empty and duplicate keys
+    keys = list(dict.fromkeys(
+        str(key).strip()
+        for key in file_keys
+        if key and str(key).strip()
+    ))
+
+    if not keys:
+        return True
 
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=60.0) as client:
             response = await client.post(
                 f"{API_URL}/v6/deleteFiles",
                 headers={
                     "Content-Type": "application/json",
                     "x-uploadthing-api-key": api_key,
                 },
-                json={
-                    "fileKeys": [file_key],
-                },
+                json={"fileKeys": keys},
             )
 
             response.raise_for_status()
 
-        logger.info("[UploadThing] Deleted file: %s", file_key)
+            result = response.json()
+
+            if isinstance(result, dict) and result.get("error"):
+                logger.error(
+                    "[UploadThing] Delete API returned an error: %s",
+                    result.get("error"),
+                )
+                return False
+
+        logger.info(
+            "[UploadThing] Delete request completed for %s file(s)",
+            len(keys),
+        )
         return True
 
     except Exception:
-        logger.exception("[UploadThing] Delete failed")
+        logger.exception("[UploadThing] Batch delete failed")
         return False
+
+
+async def delete_media(file_key):
+    """Backward-compatible single-file deletion."""
+    if not file_key:
+        return False
+
+    return await delete_media_batch([file_key])

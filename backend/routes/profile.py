@@ -13,9 +13,16 @@ from sqlalchemy.orm import Session
 
 from uuid import uuid4
 import os
+import logging
 
-import cloudinary
-import cloudinary.uploader
+logger = logging.getLogger(__name__)
+
+import tempfile
+
+from ..services.uploadthing_service import (
+    upload_media,
+    delete_media,
+)
 
 from ..database.database import get_db
 from ..database.models import (
@@ -38,29 +45,7 @@ router = APIRouter(
 )
 
 
-# =========================================================
-# CLOUDINARY CONFIGURATION
-# =========================================================
 
-CLOUDINARY_URL = os.getenv("CLOUDINARY_URL")
-
-CLOUDINARY_CLOUD_NAME = os.getenv("CLOUDINARY_CLOUD_NAME")
-CLOUDINARY_API_KEY = os.getenv("CLOUDINARY_API_KEY")
-CLOUDINARY_API_SECRET = os.getenv("CLOUDINARY_API_SECRET")
-
-
-if CLOUDINARY_URL:
-    cloudinary.config(
-        cloudinary_url=CLOUDINARY_URL,
-        secure=True,
-    )
-elif CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET:
-    cloudinary.config(
-        cloud_name=CLOUDINARY_CLOUD_NAME,
-        api_key=CLOUDINARY_API_KEY,
-        api_secret=CLOUDINARY_API_SECRET,
-        secure=True,
-    )
 
 
 # =========================================================
@@ -611,14 +596,13 @@ async def update_reel_preferences(
 # UPLOAD PROFILE PHOTO (CLOUDINARY)
 # =========================================================
 
+
 @router.post("/me/photo")
 async def upload_profile_photo(
     request: Request,
     photo: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
-
-    # AUTH
     current_user = await get_current_user_from_request(
         request=request,
         db=db,
@@ -630,18 +614,6 @@ async def upload_profile_photo(
             detail="Authentication required",
         )
 
-    # CLOUDINARY CHECK
-    if not CLOUDINARY_URL and not (
-        CLOUDINARY_CLOUD_NAME
-        and CLOUDINARY_API_KEY
-        and CLOUDINARY_API_SECRET
-    ):
-        raise HTTPException(
-            status_code=500,
-            detail="Cloudinary is not configured.",
-        )
-
-    # FILE TYPE
     content_type = (photo.content_type or "").lower()
 
     if content_type not in ALLOWED_IMAGE_TYPES:
@@ -650,7 +622,6 @@ async def upload_profile_photo(
             detail="Only JPG, PNG, WEBP or GIF images are allowed.",
         )
 
-    # READ FILE
     file_data = await photo.read()
 
     if not file_data:
@@ -659,79 +630,102 @@ async def upload_profile_photo(
             detail="Empty image file.",
         )
 
-    # FILE SIZE
     if len(file_data) > MAX_PROFILE_PHOTO_SIZE:
         raise HTTPException(
             status_code=400,
             detail="Profile photo must be 10 MB or smaller.",
         )
 
-    # UNIQUE PUBLIC ID
-    public_id = f"user_{current_user.id}_{uuid4().hex}"
+    extensions = {
+        "image/jpeg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+        "image/gif": ".gif",
+    }
 
-    # CLOUDINARY UPLOAD
-    try:
-        result = cloudinary.uploader.upload(
-            file_data,
-            resource_type="image",
-            folder="usanex/profile",
-            public_id=public_id,
-            overwrite=False,
-            unique_filename=False,
-            use_filename=False,
-            invalidate=True,
-        )
+    extension = extensions[content_type]
 
-    except Exception as error:
-        print(
-            "Cloudinary profile upload error:",
-            repr(error),
-        )
+    filename = (
+        f"user_{current_user.id}_"
+        f"{uuid4().hex}{extension}"
+    )
 
-        raise HTTPException(
-            status_code=500,
-            detail="Unable to upload profile photo to Cloudinary.",
-        )
-
-    # GET URL
-    photo_url = result.get("secure_url")
-
-    if not photo_url:
-        raise HTTPException(
-            status_code=500,
-            detail="Cloudinary did not return a photo URL.",
-        )
-
-    # SAVE IN DB
-    current_user.profile_photo = photo_url
+    temp_path = None
+    file_key = None
 
     try:
+        with tempfile.NamedTemporaryFile(
+            delete=False,
+            suffix=extension,
+        ) as temp_file:
+            temp_path = temp_file.name
+            temp_file.write(file_data)
+
+        # Upload to UploadThing
+        result = await upload_media(
+            temp_path,
+            filename,
+            content_type,
+        )
+
+        photo_url = result.get("url")
+        file_key = result.get("fileKey")
+
+        if not photo_url or not file_key:
+            raise RuntimeError(
+                "UploadThing did not return photo URL or file key"
+            )
+
+        # Save UploadThing URL in database
+        current_user.profile_photo = photo_url
+
         db.add(current_user)
         db.commit()
         db.refresh(current_user)
 
-    except Exception:
+        return {
+            "success": True,
+            "message": "Profile photo updated successfully",
+            "profile_photo": current_user.profile_photo,
+            "user": {
+                "id": current_user.id,
+                "user_id": current_user.user_id,
+                "username": current_user.username,
+                "name": current_user.name,
+                "profile_photo": current_user.profile_photo,
+                "is_private": bool(current_user.is_private),
+            },
+        }
+
+    except HTTPException:
         db.rollback()
+        if file_key:
+            await delete_media(file_key)
+        raise
+
+    except Exception as error:
+        db.rollback()
+
+        if file_key:
+            await delete_media(file_key)
+
+        logger.exception(
+            "UploadThing profile photo upload failed"
+        )
 
         raise HTTPException(
             status_code=500,
-            detail="Profile photo uploaded but could not be saved.",
+            detail="Unable to upload profile photo.",
         )
 
-    return {
-        "success": True,
-        "message": "Profile photo updated successfully",
-        "profile_photo": current_user.profile_photo,
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
-        "user": {
-            "id": current_user.id,
-            "user_id": current_user.user_id,
-            "username": current_user.username,
-            "name": current_user.name,
-            "profile_photo": current_user.profile_photo,
-            "is_private": bool(current_user.is_private),
-        },
-    }
+        await photo.close()
 
 
 # =========================================================

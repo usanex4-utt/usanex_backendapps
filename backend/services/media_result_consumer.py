@@ -4,7 +4,7 @@ import logging
 
 from backend.core.redis_client import get_redis
 from backend.database.database import SessionLocal
-from backend.database.models import Reel
+from backend.database.models import Reel, ReelDownload
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,7 @@ def _save_thumbnail_result(result: dict) -> None:
             return
 
         reel.thumbnail_url = thumbnail["url"]
+        reel.thumbnail_file_key = thumbnail.get("fileKey")
 
         db.commit()
 
@@ -120,6 +121,71 @@ def _save_transcode_result(result: dict) -> None:
         db.close()
 
 
+
+def _save_watermark_download_result(result: dict) -> None:
+    """Save the watermarked download result to PostgreSQL."""
+
+    download_id = result.get("downloadId")
+    reel_id = result.get("reelId")
+
+    if not download_id:
+        logger.warning(
+            "[media-result] Watermark result has no downloadId"
+        )
+        return
+
+    db = SessionLocal()
+
+    try:
+        download = (
+            db.query(ReelDownload)
+            .filter(ReelDownload.id == download_id)
+            .first()
+        )
+
+        if not download:
+            logger.warning(
+                "[media-result] Download %s not found",
+                download_id,
+            )
+            return
+
+        if (
+            result.get("success")
+            and result.get("url")
+        ):
+            download.status = "completed"
+            download.download_url = result["url"]
+            download.uploadthing_file_key = result.get("fileKey")
+            download.error = None
+
+            logger.info(
+                "[media-result] Watermark download completed: %s",
+                download_id,
+            )
+
+        else:
+            download.status = "failed"
+            download.error = str(
+                result.get("error") or "Watermark processing failed"
+            )[:2000]
+
+            logger.warning(
+                "[media-result] Watermark download failed: %s",
+                download_id,
+            )
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
+
+
+
 async def consume_media_results() -> None:
     """Continuously consume results sent by the C++ media worker."""
 
@@ -151,7 +217,11 @@ async def consume_media_results() -> None:
         _save_transcode_result,
         result,
                 )
-
+            elif result_type == "watermark_download":
+                await asyncio.to_thread(
+                    _save_watermark_download_result,
+                    result,
+                )
             else:
                 logger.warning(
                     "[media-result] Unknown result type: %s",

@@ -31,3 +31,18 @@ async def enqueue_transcode(reel_id: int, video_url: str):
         "inputPath": video_url,
         "outputPath": f"/tmp/reels/{reel_id}/processed.mp4",
     })
+
+async def enqueue_watermark_download(
+    reel_id: int,
+    download_id: int,
+    video_url: str,
+    username: str,
+):
+    return await enqueue({
+        "type": "watermark_download",
+        "reelId": reel_id,
+        "downloadId": download_id,
+        "inputPath": video_url,
+        "outputPath": f"/tmp/reels/downloads/{download_id}.mp4",
+        "username": username,
+    })

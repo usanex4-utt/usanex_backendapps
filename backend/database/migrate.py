@@ -292,6 +292,13 @@ def run_migrations():
             """)
         )
 
+        connection.execute(
+            text("""
+                ALTER TABLE IF EXISTS reels
+                ADD COLUMN IF NOT EXISTS thumbnail_file_key VARCHAR(500)
+            """)
+        )
+
     print(
         "[Usanex Migration] UploadThing columns checked."
     )
@@ -335,28 +342,49 @@ def run_migrations():
 
             with engine.begin() as connection:
 
-                connection.execute(text("""
-                    UPDATE reels
-                    SET likes_count = 0
-                    WHERE likes_count IS NULL
-                """))
+                # Step 1: NULL values ko 0 se replace karo
+                connection.execute(
+                    text("""
+                        UPDATE reels
+                        SET likes_count = 0
+                        WHERE likes_count IS NULL
+                    """)
+                )
 
-                connection.execute(text("""
-                    ALTER TABLE reels
-                    ALTER COLUMN likes_count
-                    SET DEFAULT 0
-                """))
+                # Step 2: Default value 0 set karo
+                connection.execute(
+                    text("""
+                        ALTER TABLE reels
+                        ALTER COLUMN likes_count
+                        SET DEFAULT 0
+                    """)
+                )
 
-                connection.execute(text("""
-                    ALTER TABLE reels
-                    ALTER COLUMN likes_count
-                    SET NOT NULL
-                """))
+                # Step 3: NULL values prevent karo
+                connection.execute(
+                    text("""
+                        ALTER TABLE reels
+                        ALTER COLUMN likes_count
+                        SET NOT NULL
+                    """)
+                )
 
             print(
                 "[Usanex Migration] "
                 "Reel likes_count initialized."
             )
+
+        else:
+            print(
+                "[Usanex Migration] "
+                "likes_count column does not exist. Skipping."
+            )
+
+    else:
+        print(
+            "[Usanex Migration] "
+            "reels table does not exist. Skipping."
+        )
 
     # -----------------------------------------------------
     # 8. Ensure unique Like per user and Reel
@@ -537,3 +565,31 @@ def run_migrations():
     print(
         "[Usanex Migration] Completed successfully."
     )
+
+        # -----------------------------------------------------
+    # Reel download watermark job migrations
+    # -----------------------------------------------------
+
+    with engine.begin() as connection:
+        connection.execute(text("""
+            ALTER TABLE IF EXISTS reel_downloads
+            ADD COLUMN IF NOT EXISTS status
+            VARCHAR(30) NOT NULL DEFAULT 'pending'
+        """))
+
+        connection.execute(text("""
+            ALTER TABLE IF EXISTS reel_downloads
+            ADD COLUMN IF NOT EXISTS download_url VARCHAR(1000)
+        """))
+
+        connection.execute(text("""
+            ALTER TABLE IF EXISTS reel_downloads
+            ADD COLUMN IF NOT EXISTS uploadthing_file_key VARCHAR(500)
+        """))
+
+        connection.execute(text("""
+            ALTER TABLE IF EXISTS reel_downloads
+            ADD COLUMN IF NOT EXISTS error TEXT
+        """))
+
+    print("[Usanex Migration] Reel download columns checked.")

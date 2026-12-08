@@ -57,6 +57,7 @@ from ..services.cloudinary_service import build_watermarked_video_url
 from ..services.uploadthing_service import (
     upload_media,
     delete_media,
+    delete_media_batch,
 )
 from ..services.reel_recommendation import get_recommended_reels
 from ..services.redis import session_service
@@ -65,6 +66,7 @@ from ..services.redis import session_service
 from ..services.job_producer import (
     enqueue_thumbnail_batch,
     enqueue_transcode,
+    enqueue_watermark_download,
 )
 from ..services.feed_cache import invalidate_profile_feeds, invalidate_search_feeds
 
@@ -1995,6 +1997,7 @@ def saved_status(
 # DOWNLOAD  (watermarked, single canonical endpoint)
 # =========================================================
 
+
 @router.post("/{reel_id}/download")
 async def download_reel(
     reel_id: int,
@@ -2004,57 +2007,178 @@ async def download_reel(
     try:
         reel = get_reel_or_404(db, reel_id)
         ensure_reel_access(db, reel, current_user)
+
         if bool(getattr(reel, "disable_download", False)):
             raise HTTPException(
                 status_code=403,
                 detail="The creator has turned off downloading for this Reel",
             )
 
-        public_id = getattr(reel, "cloudinary_public_id", None)
-        if not public_id:
-            raise HTTPException(status_code=400, detail="Reel has no Cloudinary asset")
-        # Reel ke owner ka username nikaalein
-        
         owner = db.query(User).filter(User.id == reel.user_id).first()
-
         owner_username = owner.username if owner else "UtaNexa"
 
+        # -------------------------------------------------
+        # LEGACY CLOUDINARY REELS
+        # -------------------------------------------------
+        public_id = getattr(reel, "cloudinary_public_id", None)
 
-        # Watermark URL generate karein
-        watermarked_url = build_watermarked_video_url(public_id, owner_username)
+        if public_id:
+            watermarked_url = build_watermarked_video_url(
+                public_id,
+                owner_username,
+            )
 
-        # Database mein log karein
-        db.add(ReelDownload(
+            download_record = ReelDownload(
+                user_id=current_user.id,
+                reel_id=reel.id,
+                created_at=utc_now(),
+                status="completed",
+                download_url=watermarked_url,
+            )
+            db.add(download_record)
+
+            reel.download_count = (reel.download_count or 0) + 1
+
+            interaction = create_interaction(
+                db,
+                user_id=current_user.id,
+                reel=reel,
+                event_type="download",
+                downloaded=True,
+            )
+
+            db.commit()
+
+            return {
+                "success": True,
+                "status": "completed",
+                "download_url": watermarked_url,
+                "filename": f"utanexa-reel-{reel.id}.mp4",
+                "download_count": reel.download_count,
+                "interaction_id": interaction.id,
+            }
+
+        # -------------------------------------------------
+        # UPLOADTHING REELS
+        # -------------------------------------------------
+        if not getattr(reel, "uploadthing_file_key", None):
+            raise HTTPException(
+                status_code=400,
+                detail="Reel has no supported media asset",
+            )
+
+        if reel.media_processing_status != "completed":
+            raise HTTPException(
+                status_code=409,
+                detail="Reel video is not ready for download yet",
+            )
+
+        source_url = reel.video_url
+
+        if not source_url:
+            raise HTTPException(
+                status_code=400,
+                detail="Reel video URL is missing",
+            )
+
+        download_record = ReelDownload(
             user_id=current_user.id,
             reel_id=reel.id,
             created_at=utc_now(),
-        ))
+            status="pending",
+        )
+        db.add(download_record)
+        db.flush()
+
         reel.download_count = (reel.download_count or 0) + 1
 
         interaction = create_interaction(
-            db, user_id=current_user.id, reel=reel,
-            event_type="download", downloaded=True,
+            db,
+            user_id=current_user.id,
+            reel=reel,
+            event_type="download",
+            downloaded=True,
         )
-        
+
         db.commit()
+
+        try:
+            queued = await enqueue_watermark_download(
+                reel_id=reel.id,
+                download_id=download_record.id,
+                video_url=source_url,
+                username=owner_username,
+            )
+
+            if not queued:
+                raise RuntimeError("Could not enqueue watermark job")
+
+        except Exception as queue_error:
+            download_record.status = "failed"
+            download_record.error = str(queue_error)[:2000]
+            db.commit()
+
+            raise HTTPException(
+                status_code=503,
+                detail="Could not start Reel download processing",
+            )
 
         return {
             "success": True,
-            "download_url": watermarked_url,
+            "status": "pending",
+            "download_id": download_record.id,
+            "download_url": None,
             "filename": f"utanexa-reel-{reel.id}.mp4",
             "download_count": reel.download_count,
             "interaction_id": interaction.id,
+            "message": "Your watermarked download is being prepared",
         }
 
     except HTTPException:
-        # Agar upar koi HTTP error aaya, use waisa hi aage bhej do
+        db.rollback()
         raise
+
     except Exception as e:
-        # Agar database ya code crash hota hai, toh 500 ki jagah exact error dikhao
         db.rollback()
         import traceback
-        traceback.print_exc() # Terminal mein error print karega
-        raise HTTPException(status_code=500, detail=f"Server error: {str(e)}")
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=500,
+            detail=f"Server error: {str(e)}",
+        )
+
+
+
+@router.get("/downloads/{download_id}")
+def get_reel_download_status(
+    download_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    download = (
+        db.query(ReelDownload)
+        .filter(
+            ReelDownload.id == download_id,
+            ReelDownload.user_id == current_user.id,
+        )
+        .first()
+    )
+
+    if not download:
+        raise HTTPException(
+            status_code=404,
+            detail="Download record not found",
+        )
+
+    return {
+        "success": True,
+        "download_id": download.id,
+        "reel_id": download.reel_id,
+        "status": download.status,
+        "download_url": download.download_url,
+        "error": download.error,
+        "filename": f"utanexa-reel-{download.reel_id}.mp4",
+    }
 
 
 # =========================================================
@@ -2410,6 +2534,7 @@ def report_reel(
     }
 
 
+
 @router.delete("/{reel_id}")
 async def delete_my_reel(
     reel_id: int,
@@ -2417,35 +2542,59 @@ async def delete_my_reel(
     current_user: User = Depends(get_current_user),
 ):
     reel = (
-      db.query(Reel)
-      .filter(Reel.id == reel_id)
-      .with_for_update()
-      .first()
+        db.query(Reel)
+        .filter(Reel.id == reel_id)
+        .with_for_update()
+        .first()
     )
 
     if reel is None:
         raise HTTPException(status_code=404, detail="Reel not found")
+
     if (
         reel.status in {"deleting", "deleted"}
         or reel.visibility in {"deleting", "deleted"}
     ):
         raise HTTPException(status_code=404, detail="Reel not found")
-        
+
     if reel.user_id != current_user.id:
         raise HTTPException(
             status_code=403,
             detail="You can delete only your own reel",
         )
 
-    cloudinary_public_id = getattr(reel, "cloudinary_public_id", None)
+    # Collect UploadThing media keys.
+    uploadthing_keys = list(dict.fromkeys(
+        key for key in [
+            getattr(reel, "uploadthing_file_key", None),
+            getattr(reel, "uploadthing_processed_file_key", None),
+            getattr(reel, "thumbnail_file_key", None),
+        ]
+        if key
+    ))
 
-    if not cloudinary_public_id:
+    cloudinary_public_id = getattr(
+        reel,
+        "cloudinary_public_id",
+        None,
+    )
+
+    # Mixed storage needs manual review to avoid partial deletion.
+    if uploadthing_keys and cloudinary_public_id:
         raise HTTPException(
             status_code=409,
-            detail="Cloudinary asset ID is missing. Reel was not deleted.",
+            detail="Reel has both UploadThing and Cloudinary assets. Admin review required.",
         )
 
-    if not cloudinary_ready():
+    if not uploadthing_keys and not cloudinary_public_id:
+        raise HTTPException(
+            status_code=409,
+            detail="No media storage identifiers found. Reel was not deleted.",
+        )
+
+    is_uploadthing = bool(uploadthing_keys)
+
+    if not is_uploadthing and not cloudinary_ready():
         raise HTTPException(
             status_code=503,
             detail="Cloudinary is not configured. Reel was not deleted.",
@@ -2454,7 +2603,7 @@ async def delete_my_reel(
     previous_status = reel.status
     previous_visibility = reel.visibility
 
-    # Phase 1: Hide the Reel before deleting its media.
+    # Phase 1: Hide the Reel before deleting media.
     reel.status = "deleting"
     reel.visibility = "deleting"
     reel.updated_at = utc_now()
@@ -2470,98 +2619,137 @@ async def delete_my_reel(
 
     await invalidate_feed_cache()
 
-    # Phase 2: Permanently delete the Cloudinary media.
-    try:
-        result = cloudinary.uploader.destroy(
-            cloudinary_public_id,
-            resource_type="video",
-            invalidate=True,
-        )
-        result_status = (
-            result.get("result")
-            if isinstance(result, dict)
-            else None
-        )
-
-        if result_status == "ok":
-            pass
-        elif result_status == "not found":
-            try:
-                cloudinary.api.resource(
-                    cloudinary_public_id,
-                    resource_type="video",
-                )
-            except cloudinary.exceptions.NotFound:
-                pass
-            else:
-                raise RuntimeError(
-                    "Cloudinary asset still exists"
-                )
-
-        else:
-            raise RuntimeError(
-                "Cloudinary deletion was not confirmed"
-            )
-
-    except Exception:
-        # Restore the previous state if media deletion fails.
+    # Phase 2: Delete media from the correct storage provider.
+    if is_uploadthing:
         try:
-            db.rollback()
-            current_reel = (
-                db.query(Reel)
-                .filter(Reel.id == reel_id)
-                .with_for_update()
-                .first()
+            deleted = await delete_media_batch(uploadthing_keys)
+        except Exception:
+            logger.exception(
+                "[Reels] UploadThing deletion failed for reel %s",
+                reel_id,
+            )
+            deleted = False
+
+        if not deleted:
+            # Keep the Reel hidden. Some files may already have been deleted.
+            await invalidate_feed_cache()
+            raise HTTPException(
+                status_code=502,
+                detail="UploadThing deletion failed. Reel remains hidden for admin review.",
             )
 
-            if (
-                current_reel
-                and current_reel.status == "deleting"
-                and current_reel.visibility == "deleting"
-            ):
-                current_reel.status = previous_status
-                current_reel.visibility = previous_visibility
-                current_reel.updated_at = utc_now()
-                db.commit()
+    else:
+        try:
+            result = cloudinary.uploader.destroy(
+                cloudinary_public_id,
+                resource_type="video",
+                invalidate=True,
+            )
+
+            result_status = (
+                result.get("result")
+                if isinstance(result, dict)
+                else None
+            )
+
+            if result_status == "not found":
+                try:
+                    cloudinary.api.resource(
+                        cloudinary_public_id,
+                        resource_type="video",
+                    )
+                except cloudinary.exceptions.NotFound:
+                    pass
+                else:
+                    raise RuntimeError(
+                        "Cloudinary asset still exists"
+                    )
+
+            elif result_status != "ok":
+                raise RuntimeError(
+                    "Cloudinary deletion was not confirmed"
+                )
+
         except Exception:
-            db.rollback()
-            # Keep the Reel hidden in deleting state for admin review.
+            logger.exception(
+                "[Reels] Cloudinary deletion failed for reel %s",
+                reel_id,
+            )
 
-        await invalidate_feed_cache()
+            # Restore only for legacy Cloudinary deletion failure.
+            try:
+                db.rollback()
+                current_reel = (
+                    db.query(Reel)
+                    .filter(Reel.id == reel_id)
+                    .with_for_update()
+                    .first()
+                )
 
-        raise HTTPException(
-            status_code=502,
-            detail="Cloudinary deletion failed. Please retry or contact admin.",
+                if (
+                    current_reel
+                    and current_reel.status == "deleting"
+                    and current_reel.visibility == "deleting"
+                ):
+                    current_reel.status = previous_status
+                    current_reel.visibility = previous_visibility
+                    current_reel.updated_at = utc_now()
+                    db.commit()
+
+            except Exception:
+                db.rollback()
+                # Keep hidden for admin review.
+
+            await invalidate_feed_cache()
+
+            raise HTTPException(
+                status_code=502,
+                detail="Cloudinary deletion failed. Please retry or contact admin.",
+            )
+
+    # Phase 3: Mark the Reel as deleted.
+    try:
+        current_reel = (
+            db.query(Reel)
+            .filter(Reel.id == reel_id)
+            .with_for_update()
+            .first()
         )
 
-    # Phase 3: Mark permanently deleted.
-    reel.status = "deleted"
-    reel.visibility = "deleted"
-    reel.updated_at = utc_now()
+        if current_reel is None:
+            raise RuntimeError("Reel record disappeared")
 
-    try:
+        current_reel.status = "deleted"
+        current_reel.visibility = "deleted"
+        current_reel.updated_at = utc_now()
+
         db.commit()
+
     except Exception:
         db.rollback()
         await invalidate_feed_cache()
+
         raise HTTPException(
             status_code=500,
             detail="Media deleted. Reel remains hidden for admin review.",
         )
 
     await invalidate_feed_cache()
-
-    # Profile + search feed cache invalidation after successful delete
     await invalidate_profile_feeds(current_user.id)
     await invalidate_search_feeds()
 
     return {
         "success": True,
         "message": "Reel permanently deleted",
-        "cloudinary_deleted": True,
+        "storage_deleted": (
+            "uploadthing" if is_uploadthing else "cloudinary"
+        ),
+        "deleted_file_count": (
+            len(uploadthing_keys) if is_uploadthing else 1
+        ),
         "record_preserved": True,
     }
-    
+
     
 
 
