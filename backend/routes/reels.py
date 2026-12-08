@@ -58,7 +58,10 @@ from ..services.reel_recommendation import get_recommended_reels
 from ..services.redis import session_service
 
 # New imports for thumbnail job + feed cache invalidation
-from ..services.job_producer import enqueue_thumbnail_batch
+from ..services.job_producer import (
+    enqueue_thumbnail_batch,
+    enqueue_transcode,
+)
 from ..services.feed_cache import invalidate_profile_feeds, invalidate_search_feeds
 
 
@@ -1228,6 +1231,10 @@ async def upload_reel(
 
         # Thumbnail job + profile/search feed cache invalidation
         await enqueue_thumbnail_batch(reel.id, reel.video_url)
+        await enqueue_transcode(
+        reel.id,
+        reel.video_url,
+        )
         await invalidate_profile_feeds(current_user.id)
         await invalidate_search_feeds()
 

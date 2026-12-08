@@ -23,3 +23,11 @@ async def enqueue_thumbnail_batch(reel_id: int, video_url: str):
         "inputPath": video_url,
         "outputDir": f"/tmp/reels/{reel_id}",
     })
+
+async def enqueue_transcode(reel_id: int, video_url: str):
+    return await enqueue({
+        "type": "transcode",
+        "reelId": reel_id,
+        "inputPath": video_url,
+        "outputPath": f"/tmp/reels/{reel_id}/processed.mp4",
+    })

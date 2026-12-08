@@ -1,6 +1,7 @@
 # =========================================================
 # USANEX — FASTAPI APPLICATION ENTRY POINT
 # =========================================================
+from .services.media_result_consumer import consume_media_results
 
 import asyncio
 import httpx
@@ -190,15 +191,29 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.warning("[Usanex] Redis ping raised error: %s", exc)
 
+    media_result_task = None
+
     if redis_ok:
         print("[Usanex] Redis Connected successfully")
+
         try:
             await redis_ws_manager.start()
             print("[Usanex] WebSocket Redis Manager started")
         except Exception as exc:
-            logger.warning("[Usanex] WebSocket Redis Manager failed to start: %s", exc)
+            logger.warning(
+                "[Usanex] WebSocket Redis Manager failed to start: %s", exc
+            )
+
+        media_result_task = asyncio.create_task(
+            consume_media_results()
+        )
+        print("[Usanex] Media Result Consumer started")
+
     else:
-        logger.warning("[Usanex] Redis is not reachable at startup; continuing in degraded mode")
+        logger.warning(
+            "[Usanex] Redis is not reachable at startup; "
+            "continuing in degraded mode"
+        )
 
     # -----------------------------------------------------
     # 4. SELF PING BACKGROUND TASK
@@ -237,6 +252,14 @@ async def lifespan(app: FastAPI):
         yield
 
     finally:
+        if media_result_task:
+            print("[Usanex] Stopping Media Result Consumer...")
+            media_result_task.cancel()
+
+            try:
+                await media_result_task
+            except asyncio.CancelledError:
+                pass
 
         print("[Usanex] Stopping Self-ping task...")
         ping_task.cancel()
@@ -249,7 +272,9 @@ async def lifespan(app: FastAPI):
         try:
             await redis_ws_manager.stop()
         except Exception as exc:
-            logger.warning("[Usanex] Error stopping WebSocket Redis Manager: %s", exc)
+            logger.warning(
+                "[Usanex] Error stopping WebSocket Redis Manager: %s", exc
+            )
 
         try:
             await close_redis()
@@ -272,7 +297,6 @@ app = FastAPI(
         "Couple Chat, Reels, Search, Users and NEXA AI assistant."
     ),
     lifespan=lifespan,
-    telemetry={"logs": False},
 )
 
 

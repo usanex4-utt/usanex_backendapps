@@ -732,6 +732,35 @@ class Reel(Base):
         nullable=True,
     )
 
+    # -----------------------------
+    # MEDIA STORAGE
+    # -----------------------------
+
+    uploadthing_file_key = Column(
+        String(500),
+        nullable=True,
+        index=True,
+    )
+
+    uploadthing_processed_file_key = Column(
+        String(500),
+        nullable=True,
+        index=True,
+    )
+
+    media_processing_status = Column(
+        String(30),
+        nullable=False,
+        default="pending",
+        server_default="pending",
+        index=True,
+    )
+
+    media_processing_error = Column(
+        Text,
+        nullable=True,
+    )
+
     thumbnail_url = Column(
         String(1000),
         nullable=True,

@@ -1,0 +1,174 @@
+import asyncio
+import json
+import logging
+
+from backend.core.redis_client import get_redis
+from backend.database.database import SessionLocal
+from backend.database.models import Reel
+
+logger = logging.getLogger(__name__)
+
+RESULT_QUEUE = "usanex:jobs:media:results"
+
+
+def _save_thumbnail_result(result: dict) -> None:
+    """Save the first successfully uploaded thumbnail URL to PostgreSQL."""
+
+    reel_id = result.get("reelId")
+    thumbnails = result.get("thumbnails") or []
+
+    if not reel_id:
+        logger.warning("[media-result] Thumbnail result has no reelId")
+        return
+
+    thumbnail = next(
+        (
+            item for item in thumbnails
+            if isinstance(item, dict) and item.get("url")
+        ),
+        None,
+    )
+
+    if not thumbnail:
+        logger.warning(
+            "[media-result] No uploaded thumbnail URL for reel %s",
+            reel_id,
+        )
+        return
+
+    db = SessionLocal()
+
+    try:
+        reel = db.query(Reel).filter(Reel.id == reel_id).first()
+
+        if not reel:
+            logger.warning(
+                "[media-result] Reel %s not found",
+                reel_id,
+            )
+            return
+
+        reel.thumbnail_url = thumbnail["url"]
+
+        db.commit()
+
+        logger.info(
+            "[media-result] Thumbnail updated for reel %s",
+            reel_id,
+        )
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
+
+
+def _save_transcode_result(result: dict) -> None:
+    """Save the processed video result to PostgreSQL."""
+
+    reel_id = result.get("reelId")
+
+    if not reel_id:
+        logger.warning("[media-result] Transcode result has no reelId")
+        return
+
+    db = SessionLocal()
+
+    try:
+        reel = db.query(Reel).filter(Reel.id == reel_id).first()
+
+        if not reel:
+            logger.warning(
+                "[media-result] Reel %s not found",
+                reel_id,
+            )
+            return
+
+        if result.get("success") and result.get("url"):
+            reel.video_url = result["url"]
+            reel.uploadthing_processed_file_key = result.get("fileKey")
+            reel.media_processing_status = "completed"
+            reel.media_processing_error = None
+
+            logger.info(
+                "[media-result] Transcode completed for reel %s",
+                reel_id,
+            )
+
+        else:
+            reel.media_processing_status = "failed"
+            reel.media_processing_error = str(
+                result.get("error") or result.get("uploadError")
+                or "Video processing failed"
+            )[:2000]
+
+            logger.warning(
+                "[media-result] Transcode failed for reel %s: %s",
+                reel_id,
+                reel.media_processing_error,
+            )
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
+
+
+async def consume_media_results() -> None:
+    """Continuously consume results sent by the C++ media worker."""
+
+    logger.info("[media-result] Consumer started")
+
+    while True:
+        try:
+            item = await get_redis().brpop(
+                RESULT_QUEUE,
+                timeout=5,
+            )
+
+            if not item:
+                continue
+
+            _, raw_result = item
+            result = json.loads(raw_result)
+
+            result_type = result.get("type")
+
+            if result_type == "thumbnail_batch":
+                await asyncio.to_thread(
+                    _save_thumbnail_result,
+                    result,
+                )
+
+            elif result_type == "transcode":
+               await asyncio.to_thread(
+        _save_transcode_result,
+        result,
+                )
+
+            else:
+                logger.warning(
+                    "[media-result] Unknown result type: %s",
+                    result_type,
+                )
+
+        except asyncio.CancelledError:
+            logger.info("[media-result] Consumer cancelled")
+            raise
+
+        except json.JSONDecodeError:
+            logger.exception(
+                "[media-result] Invalid JSON received from Redis"
+            )
+
+        except Exception:
+            logger.exception(
+                "[media-result] Error while processing result"
+            )
+            await asyncio.sleep(2)

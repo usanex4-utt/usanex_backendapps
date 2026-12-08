@@ -119,6 +119,75 @@ def initialize_boolean_column(table_name, column_name):
     )
 
 
+def initialize_string_column(
+    table_name: str,
+    column_name: str,
+    default_value: str,
+):
+    """
+    Safely initialize a String status column.
+    Preserves existing non-NULL values.
+    """
+
+    inspector = inspect(engine)
+
+    if not inspector.has_table(table_name):
+        print(
+            f"[Usanex Migration] {table_name} not found. Skipping."
+        )
+        return
+
+    columns = {
+        column["name"]: column
+        for column in inspector.get_columns(table_name)
+    }
+
+    if column_name not in columns:
+        print(
+            f"[Usanex Migration] "
+            f"{table_name}.{column_name} not found. Skipping."
+        )
+        return
+
+    with engine.begin() as connection:
+
+        connection.execute(
+            text(
+                f'''
+                UPDATE "{table_name}"
+                SET "{column_name}" = :default_value
+                WHERE "{column_name}" IS NULL
+                '''
+            ),
+            {"default_value": default_value},
+        )
+
+        connection.execute(
+            text(
+                f'''
+                ALTER TABLE "{table_name}"
+                ALTER COLUMN "{column_name}"
+                SET DEFAULT 'pending'
+                '''
+            )
+        )
+
+        connection.execute(
+            text(
+                f'''
+                ALTER TABLE "{table_name}"
+                ALTER COLUMN "{column_name}"
+                SET NOT NULL
+                '''
+            )
+        )
+
+    print(
+        f"[Usanex Migration] "
+        f"{table_name}.{column_name} initialized."
+    )
+
+
 def run_migrations():
 
     """
@@ -134,6 +203,20 @@ def run_migrations():
     """
 
     print("[Usanex Migration] Starting migrations...")
+
+    # -----------------------------------------------------
+    # 1. Enable pgvector extension
+    # -----------------------------------------------------
+
+    with engine.begin() as connection:
+
+        connection.execute(
+            text("CREATE EXTENSION IF NOT EXISTS vector")
+        )
+
+    print("[Usanex Migration] pgvector extension checked.")
+
+    # Baaki existing migration code yahin se continue rahega.
 
     # -----------------------------------------------------
     # 1. Enable pgvector extension
@@ -190,6 +273,16 @@ def run_migrations():
 
     print(
         "[Usanex Migration] Missing columns checked."
+    )
+
+    # -----------------------------------------------------
+    # Initialize Reel media processing status
+    # -----------------------------------------------------
+
+    initialize_string_column(
+        table_name="reels",
+        column_name="media_processing_status",
+        default_value="pending",
     )
 
     # -----------------------------------------------------
