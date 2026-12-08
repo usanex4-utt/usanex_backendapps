@@ -54,6 +54,10 @@ from ..services.access_control import (
     PRIVATE_CONTENT_MESSAGE,
 )
 from ..services.cloudinary_service import build_watermarked_video_url
+from ..services.uploadthing_service import (
+    upload_media,
+    delete_media,
+)
 from ..services.reel_recommendation import get_recommended_reels
 from ..services.redis import session_service
 
@@ -1116,6 +1120,7 @@ def get_saved_reels(
 # UPLOAD
 # =========================================================
 
+
 @router.post("/upload")
 async def upload_reel(
     video: UploadFile = File(...),
@@ -1126,15 +1131,18 @@ async def upload_reel(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    if not cloudinary_ready():
-        raise HTTPException(status_code=503, detail="Cloudinary is not configured")
-
     filename = video.filename or "video.mp4"
     extension = Path(filename).suffix.lower()
     content_type = (video.content_type or "").lower()
 
-    if content_type not in ALLOWED_VIDEO_TYPES and extension not in ALLOWED_VIDEO_EXTENSIONS:
-        raise HTTPException(status_code=400, detail="Unsupported video format")
+    if (
+        content_type not in ALLOWED_VIDEO_TYPES
+        and extension not in ALLOWED_VIDEO_EXTENSIONS
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported video format",
+        )
 
     caption_value = normalize_optional_text(caption, MAX_CAPTION_LENGTH)
     hashtags_value = normalize_optional_text(hashtags, MAX_HASHTAGS_LENGTH)
@@ -1143,59 +1151,62 @@ async def upload_reel(
 
     temp_path = None
     total_size = 0
-    cloudinary_public_id = None
+    uploadthing_file_key = None
+    db_committed = False
 
     try:
         suffix = extension if extension else ".mp4"
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
+
+        with tempfile.NamedTemporaryFile(
+            delete=False,
+            suffix=suffix,
+        ) as temp_file:
             temp_path = temp_file.name
+
             while True:
                 chunk = await video.read(1024 * 1024)
+
                 if not chunk:
                     break
+
                 total_size += len(chunk)
+
                 if total_size > MAX_VIDEO_SIZE:
-                    raise HTTPException(status_code=413, detail="Video size exceeds 2 GB limit")
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Video size exceeds 2 GB limit",
+                    )
+
                 temp_file.write(chunk)
 
         if total_size <= 0:
-            raise HTTPException(status_code=400, detail="Video file is empty")
+            raise HTTPException(
+                status_code=400,
+                detail="Video file is empty",
+            )
 
-        public_id = "reel_" + uuid.uuid4().hex
-        upload_result = cloudinary.uploader.upload_large(
+        # Upload original video to UploadThing
+        upload_result = await upload_media(
             temp_path,
-            resource_type="video",
-            folder="usanex/reels",
-            public_id=public_id,
-            overwrite=False,
-            chunk_size=20_000_000,
+            filename,
+            content_type or "video/mp4",
         )
 
-        video_url = upload_result.get("secure_url")
-        if not video_url:
-            raise RuntimeError("Cloudinary did not return video URL")
+        video_url = upload_result.get("url")
+        uploadthing_file_key = upload_result.get("fileKey")
 
-        cloudinary_public_id = upload_result.get("public_id")
-        duration = float(upload_result.get("duration") or 0)
-        thumbnail_url = None
-        if cloudinary_public_id:
-            try:
-                thumb = cloudinary.utils.cloudinary_url(
-                    cloudinary_public_id,
-                    resource_type="video",
-                    secure=True,
-                    format="jpg",
-                )
-                thumbnail_url = thumb[0] if isinstance(thumb, tuple) else thumb
-            except Exception:
-                thumbnail_url = None
+        if not video_url or not uploadthing_file_key:
+            raise RuntimeError(
+                "UploadThing did not return video URL or file key"
+            )
 
         now = utc_now()
+
         reel = Reel(
             user_id=current_user.id,
             video_url=video_url,
-            thumbnail_url=thumbnail_url,
-            duration=duration,
+            thumbnail_url=None,
+            duration=0,
             file_size=total_size,
             caption=caption_value,
             hashtags=hashtags_value,
@@ -1220,49 +1231,80 @@ async def upload_reel(
             updated_at=now,
         )
 
-        if hasattr(reel, "cloudinary_public_id"):
-            reel.cloudinary_public_id = cloudinary_public_id
+        reel.uploadthing_file_key = uploadthing_file_key
+        reel.media_processing_status = "pending"
 
         db.add(reel)
         db.commit()
+        db_committed = True
         db.refresh(reel)
 
         await invalidate_feed_cache()
 
-        # Thumbnail job + profile/search feed cache invalidation
-        await enqueue_thumbnail_batch(reel.id, reel.video_url)
-        await enqueue_transcode(
-        reel.id,
-        reel.video_url,
+        # Existing C++ media worker pipeline
+        await enqueue_thumbnail_batch(
+            reel.id,
+            reel.video_url,
         )
+
+        await enqueue_transcode(
+            reel.id,
+            reel.video_url,
+        )
+
         await invalidate_profile_feeds(current_user.id)
         await invalidate_search_feeds()
 
         return {
             "success": True,
             "message": "Reel uploaded successfully",
-            "storage": "cloudinary",
-            "cloudinary_public_id": cloudinary_public_id,
+            "storage": "uploadthing",
+            "uploadthing_file_key": uploadthing_file_key,
             "reel": serialize_reel(reel, current_user),
         }
 
     except HTTPException:
         db.rollback()
-        if cloudinary_public_id:
-            delete_cloudinary_video(cloudinary_public_id)
+
+        if uploadthing_file_key and not db_committed:
+            try:
+                await delete_media(uploadthing_file_key)
+            except Exception:
+                logger.exception(
+                    "UploadThing cleanup failed"
+                )
+
         raise
+
     except Exception as exc:
-        logger.exception("Reel upload failed with unexpected error")
+        logger.exception(
+            "Reel upload failed with unexpected error"
+        )
+
         db.rollback()
-        if cloudinary_public_id:
-            delete_cloudinary_video(cloudinary_public_id)
-        raise HTTPException(status_code=500, detail=f"Reel upload failed: {exc}")
+
+        if uploadthing_file_key and not db_committed:
+            try:
+                await delete_media(uploadthing_file_key)
+            except Exception:
+                logger.exception(
+                    "UploadThing cleanup failed"
+                )
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Reel upload failed: {exc}",
+        )
+
     finally:
         if temp_path and os.path.exists(temp_path):
             try:
                 os.remove(temp_path)
             except Exception:
-                pass
+                logger.exception(
+                    "Temporary video cleanup failed"
+                )
+
         try:
             await video.close()
         except Exception:

@@ -1,4 +1,3 @@
-
 from sqlalchemy import (
     inspect,
     text,
@@ -149,6 +148,10 @@ def initialize_string_column(
         )
         return
 
+    # ALTER COLUMN ... SET DEFAULT does not accept bind
+    # parameters, so quote the literal safely.
+    safe_default = str(default_value).replace("'", "''")
+
     with engine.begin() as connection:
 
         connection.execute(
@@ -167,7 +170,7 @@ def initialize_string_column(
                 f'''
                 ALTER TABLE "{table_name}"
                 ALTER COLUMN "{column_name}"
-                SET DEFAULT 'pending'
+                SET DEFAULT '{safe_default}'
                 '''
             )
         )
@@ -189,7 +192,6 @@ def initialize_string_column(
 
 
 def run_migrations():
-
     """
     USANEX database migrations.
 
@@ -198,6 +200,7 @@ def run_migrations():
     - Preserve existing data.
     - Initialize safe defaults.
     - Support INTEGER and BOOLEAN status columns.
+    - Initialize UploadThing file key columns.
     - Ensure Reel Like uniqueness.
     - Make connection_request_id nullable.
     """
@@ -215,22 +218,6 @@ def run_migrations():
         )
 
     print("[Usanex Migration] pgvector extension checked.")
-
-    # Baaki existing migration code yahin se continue rahega.
-
-    # -----------------------------------------------------
-    # 1. Enable pgvector extension
-    # -----------------------------------------------------
-
-    with engine.begin() as connection:
-
-        connection.execute(
-            text("CREATE EXTENSION IF NOT EXISTS vector")
-        )
-
-    print(
-        "[Usanex Migration] pgvector extension checked."
-    )
 
     # -----------------------------------------------------
     # 2. Add missing columns from SQLAlchemy models
@@ -276,7 +263,7 @@ def run_migrations():
     )
 
     # -----------------------------------------------------
-    # Initialize Reel media processing status
+    # 3. Initialize Reel media processing status
     # -----------------------------------------------------
 
     initialize_string_column(
@@ -286,7 +273,31 @@ def run_migrations():
     )
 
     # -----------------------------------------------------
-    # 3. Initialize Chat delivered status
+    # 4. Initialize UploadThing file keys
+    # -----------------------------------------------------
+
+    with engine.begin() as connection:
+
+        connection.execute(
+            text("""
+                ALTER TABLE IF EXISTS reels
+                ADD COLUMN IF NOT EXISTS uploadthing_file_key VARCHAR(500)
+            """)
+        )
+
+        connection.execute(
+            text("""
+                ALTER TABLE IF EXISTS reels
+                ADD COLUMN IF NOT EXISTS uploadthing_processed_file_key VARCHAR(500)
+            """)
+        )
+
+    print(
+        "[Usanex Migration] UploadThing columns checked."
+    )
+
+    # -----------------------------------------------------
+    # 5. Initialize Chat delivered status
     # -----------------------------------------------------
 
     initialize_boolean_column(
@@ -299,7 +310,7 @@ def run_migrations():
     )
 
     # -----------------------------------------------------
-    # 4. Initialize Reel download preference
+    # 6. Initialize Reel download preference
     # -----------------------------------------------------
 
     initialize_boolean_column(
@@ -308,7 +319,7 @@ def run_migrations():
     )
 
     # -----------------------------------------------------
-    # 5. Initialize Reel likes_count
+    # 7. Initialize Reel likes_count
     # -----------------------------------------------------
 
     inspector = inspect(engine)
@@ -348,7 +359,7 @@ def run_migrations():
             )
 
     # -----------------------------------------------------
-    # 6. Ensure unique Like per user and Reel
+    # 8. Ensure unique Like per user and Reel
     # -----------------------------------------------------
 
     inspector = inspect(engine)
@@ -462,7 +473,7 @@ def run_migrations():
             )
 
     # -----------------------------------------------------
-    # 7. Make connection_request_id nullable
+    # 9. Make connection_request_id nullable
     # -----------------------------------------------------
 
     inspector = inspect(engine)
@@ -520,7 +531,7 @@ def run_migrations():
         )
 
     # -----------------------------------------------------
-    # 8. Migration completed
+    # 10. Migration completed
     # -----------------------------------------------------
 
     print(
