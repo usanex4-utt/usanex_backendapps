@@ -88,7 +88,7 @@ def _save_transcode_result(result: dict) -> None:
             return
 
         if result.get("success") and result.get("url"):
-            reel.video_url = result["url"]
+            reel.uploadthing_processed_url = result["url"]
             reel.uploadthing_processed_file_key = result.get("fileKey")
             reel.media_processing_status = "completed"
             reel.media_processing_error = None

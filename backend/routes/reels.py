@@ -267,7 +267,7 @@ def serialize_reel(reel: Reel, creator: Optional[User] = None) -> dict[str, Any]
     return {
         "id": reel.id,
         "user_id": reel.user_id,
-        "video_url": reel.video_url,
+        "video_url": getattr(reel, "uploadthing_processed_url", None) or reel.video_url,
         "thumbnail_url": reel.thumbnail_url,
         "cloudinary_public_id": getattr(reel, "cloudinary_public_id", None),
         "duration": float(reel.duration or 0),

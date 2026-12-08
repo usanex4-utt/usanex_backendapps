@@ -295,6 +295,13 @@ def run_migrations():
         connection.execute(
             text("""
                 ALTER TABLE IF EXISTS reels
+                ADD COLUMN IF NOT EXISTS uploadthing_processed_url VARCHAR(1000)
+            """)
+        )
+
+        connection.execute(
+            text("""
+                ALTER TABLE IF EXISTS reels
                 ADD COLUMN IF NOT EXISTS thumbnail_file_key VARCHAR(500)
             """)
         )

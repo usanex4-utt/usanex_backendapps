@@ -748,6 +748,8 @@ class Reel(Base):
         index=True,
     )
 
+    uploadthing_processed_url = Column(String(1000), nullable=True)
+
     media_processing_status = Column(
         String(30),
         nullable=False,
