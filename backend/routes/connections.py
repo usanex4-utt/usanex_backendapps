@@ -831,6 +831,8 @@ async def remove_personal_category(connected_user_id: str, request: Request, db:
 # ============================================================
 # HOME CONNECTIONS
 # ============================================================
+
+
 @router.get("")
 @router.get("/")
 async def get_connections(request: Request, db: Session = Depends(get_db)):
@@ -849,7 +851,49 @@ async def get_connections(request: Request, db: Session = Depends(get_db)):
         .all()
     )
 
-    # Har connected person ke saath latest message time nikaalo
+    # Collect connected user IDs, preserving existing order
+    connection_entries = []
+    seen = set()
+
+    for row in rows:
+        other_id = (
+            row.user_two_id
+            if row.user_one_id == current_user.id
+            else row.user_one_id
+        )
+
+        if other_id not in seen:
+            seen.add(other_id)
+            connection_entries.append((other_id, row.created_at))
+
+    other_ids = [item[0] for item in connection_entries]
+
+    if not other_ids:
+        return {"success": True, "users": [], "connections": []}
+
+    # Fetch all connected users in one query
+    user_rows = (
+        db.query(User)
+        .filter(User.id.in_(other_ids))
+        .all()
+    )
+    user_map = {user.id: user for user in user_rows}
+
+    # Fetch all personal categories in one query
+    category_rows = (
+        db.query(UserConnectionCategory)
+        .filter(
+            UserConnectionCategory.user_id == current_user.id,
+            UserConnectionCategory.connected_user_id.in_(other_ids),
+        )
+        .all()
+    )
+    category_map = {
+        item.connected_user_id: item.category
+        for item in category_rows
+    }
+
+    # Fetch latest message times only for connected users
     other_user_id = case(
         (ChatMessage.sender_id == current_user.id, ChatMessage.receiver_id),
         else_=ChatMessage.sender_id,
@@ -864,7 +908,8 @@ async def get_connections(request: Request, db: Session = Depends(get_db)):
             or_(
                 ChatMessage.sender_id == current_user.id,
                 ChatMessage.receiver_id == current_user.id,
-            )
+            ),
+            other_user_id.in_(other_ids),
         )
         .group_by(other_user_id)
         .all()
@@ -874,6 +919,8 @@ async def get_connections(request: Request, db: Session = Depends(get_db)):
         item.other_id: item.last_message_at
         for item in message_times
     }
+
+    # Fetch unread counts only for connected users
     unread_rows = (
         db.query(
             ChatMessage.sender_id.label("other_id"),
@@ -881,6 +928,7 @@ async def get_connections(request: Request, db: Session = Depends(get_db)):
         )
         .filter(
             ChatMessage.receiver_id == current_user.id,
+            ChatMessage.sender_id.in_(other_ids),
             ChatMessage.is_read == 0,
             ChatMessage.is_deleted == 0,
         )
@@ -894,30 +942,15 @@ async def get_connections(request: Request, db: Session = Depends(get_db)):
     }
 
     users = []
-    seen = set()
 
-    for row in rows:
-        other_id = (
-            row.user_two_id
-            if row.user_one_id == current_user.id
-            else row.user_one_id
-        )
+    for other_id, connection_created_at in connection_entries:
+        user = user_map.get(other_id)
 
-        if other_id in seen:
-            continue
-        seen.add(other_id)
-
-        user = db.query(User).filter(User.id == other_id).first()
         if user is None:
             continue
 
-        personal_category = get_personal_category(
-            db, current_user.id, user.id
-        )
-        category = personal_category.category if personal_category else None
-
+        category = category_map.get(other_id)
         last_message_at = last_message_map.get(other_id)
-        connection_created_at = row.created_at
 
         users.append({
             "id": user.id,
@@ -942,7 +975,8 @@ async def get_connections(request: Request, db: Session = Depends(get_db)):
         })
 
     return {"success": True, "users": users, "connections": users}
-
+    
+        
 
 @router.post("/request/cancel")
 async def cancel_connection_request(
