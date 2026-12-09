@@ -25,8 +25,7 @@ from fastapi import (
     WebSocketDisconnect,
     Body,
 )
-
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, or_, text
 from sqlalchemy.orm import Session
 
 from ..database.database import SessionLocal
