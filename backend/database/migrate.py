@@ -306,6 +306,13 @@ def run_migrations():
             """)
         )
 
+        connection.execute(
+    text("""
+        ALTER TABLE IF EXISTS reels
+        ADD COLUMN IF NOT EXISTS cloudinary_original_url VARCHAR(1000)
+    """)
+)
+
     print(
         "[Usanex Migration] UploadThing columns checked."
     )

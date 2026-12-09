@@ -83,6 +83,7 @@ from .routes import (
     search,
     users,
     admin_moments,
+    admin_media_migration,
     moment,
     admin_auth,
     admin_dashboard,
@@ -401,6 +402,7 @@ app.include_router(reels.router)
 app.include_router(search.router)
 app.include_router(users.router)
 app.include_router(admin_moments.router)
+app.include_router(admin_media_migration.router)
 app.include_router(moment.router)
 app.include_router(admin_auth.router)
 app.include_router(admin_dashboard.router)
