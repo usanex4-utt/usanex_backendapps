@@ -293,11 +293,23 @@ async def get_follow_status(
 ):
     current_user = await get_authenticated_user(request, db)
 
-    target_user = db.query(User).filter(User.user_id == user_id.strip()).first()
-    if target_user is None:
+    # Resolve the target and follow state in one database round-trip.
+    follow_row = (
+        db.query(User.id, UserFollow.id)
+        .outerjoin(
+            UserFollow,
+            (UserFollow.follower_id == current_user.id)
+            & (UserFollow.following_id == User.id),
+        )
+        .filter(User.user_id == user_id.strip())
+        .first()
+    )
+    if follow_row is None:
         raise HTTPException(status_code=404, detail="User not found")
 
-    if target_user.id == current_user.id:
+    target_user_id, follow_id = follow_row
+
+    if target_user_id == current_user.id:
         return {
             "success": True,
             "is_following": False,
@@ -305,7 +317,7 @@ async def get_follow_status(
             "status": "not_following",
         }
 
-    following = get_follow(db, current_user.id, target_user.id) is not None
+    following = follow_id is not None
     return {
         "success": True,
         "is_following": following,
