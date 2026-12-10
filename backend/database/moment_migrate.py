@@ -188,6 +188,8 @@ _DDL = [
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
     """,
+    # 🚨 FIX: Purane table mein recipient_user_id column add karo
+    "ALTER TABLE nex_moment_notifications ADD COLUMN IF NOT EXISTS recipient_user_id VARCHAR(30)",
     "CREATE INDEX IF NOT EXISTS ix_nex_moment_notif_r ON nex_moment_notifications(recipient_user_id, created_at DESC)",
 ]
 

@@ -138,7 +138,7 @@ def init_redis() -> redis.Redis:
             decode_responses=True,
             max_connections=20,
             socket_connect_timeout=10,
-            socket_timeout=10,
+            socket_timeout=30,
             health_check_interval=30,
             socket_keepalive=True,
         )
