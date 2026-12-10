@@ -163,7 +163,6 @@ async def get_valid_session(
         await session_service.delete_session(session_token, session.user_id)
         return None
 
-    await session_service.cache_session(session_token, session.user_id, expires_at)
     return session
 
 
