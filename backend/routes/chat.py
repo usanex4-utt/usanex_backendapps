@@ -1589,6 +1589,10 @@ async def home_chat_websocket(websocket: WebSocket):
                 session_token, current_user.id, expires_at
             )
 
+        # Release the authentication DB connection before the long-lived
+        # home chat WebSocket loop. The socket does not need this DB session.
+        db.close()
+
         await websocket.accept()
         await chat_manager.connect(current_user.id, websocket)
         registered = True
