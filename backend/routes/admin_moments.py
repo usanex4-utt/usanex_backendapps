@@ -1,34 +1,60 @@
+# =========================================================
+# USANEX — ADMIN NEX MOMENTS
+# backend/routes/admin_moments.py
+# =========================================================
+"""
+Admin moderation surface for the Moments feature.
+
+Auth: caller must be an authenticated User with `is_admin=True`.
+These routes do not use the separate AdminUser bearer — see
+`admin_auth.get_current_admin` for that path.
+
+Every moderation action is recorded in `nex_moment_audit_logs` with the
+before/after status so the audit-logs endpoint can reconstruct history.
+"""
+
+from __future__ import annotations
 
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
 from sqlalchemy import text
+from sqlalchemy.orm import Session
 
 from ..database.database import get_db
 from .auth import get_current_user_from_request
-
 
 router = APIRouter(
     prefix="/api/admin/moments",
     tags=["Admin Nex Moments"],
 )
 
+AUDIT_LOG_LIMIT_DEFAULT = 50
+AUDIT_LOG_LIMIT_MAX = 100
+MODERATION_REASON_MIN = 3
+MODERATION_REASON_MAX = 1000
+
 
 class ModerationRequest(BaseModel):
-    reason: str = Field(min_length=3, max_length=1000)
+    reason: str = Field(
+        min_length=MODERATION_REASON_MIN,
+        max_length=MODERATION_REASON_MAX,
+    )
 
 
 def require_admin(user=Depends(get_current_user_from_request)):
+    """Guard: authenticated user with `is_admin=True`."""
     if user is None:
         raise HTTPException(status_code=401, detail="Login required")
-
     if not getattr(user, "is_admin", False):
         raise HTTPException(status_code=403, detail="Admin access required")
-
     return user
 
+
+# =========================================================
+# LISTS
+# =========================================================
 
 @router.get("/moderation-list")
 def moderation_list(
@@ -41,7 +67,7 @@ def moderation_list(
     db: Session = Depends(get_db),
 ):
     conditions = ["moderation_status IN ('hidden', 'removed')"]
-    params = {"limit": limit}
+    params: dict = {"limit": limit}
 
     if status != "all":
         conditions.append("moderation_status = :status")
@@ -59,9 +85,12 @@ def moderation_list(
     """)
 
     rows = db.execute(query, params).mappings().all()
-
     return {"items": [dict(row) for row in rows]}
 
+
+# =========================================================
+# MODERATION
+# =========================================================
 
 def moderate_moment(
     moment_id: int,
@@ -70,41 +99,47 @@ def moderate_moment(
     admin_user_id: str,
     db: Session,
 ):
+    """
+    Apply `hidden` or `removed` to a moment.
+
+    Uses FOR UPDATE to serialize concurrent moderators. Refuses to
+    re-hide an already-hidden moment and refuses to re-remove.
+    """
     if action not in ("hidden", "removed"):
         raise HTTPException(
-            status_code=400,
-            detail="Invalid moderation action",
+            status_code=400, detail="Invalid moderation action"
         )
 
     try:
-        row = db.execute(
-            text("""
-                SELECT id, moderation_status
-                FROM nex_moments
-                WHERE id = :moment_id
-                FOR UPDATE
-            """),
-            {"moment_id": moment_id},
-        ).mappings().first()
+        row = (
+            db.execute(
+                text("""
+                    SELECT id, moderation_status
+                    FROM nex_moments
+                    WHERE id = :moment_id
+                    FOR UPDATE
+                """),
+                {"moment_id": moment_id},
+            )
+            .mappings()
+            .first()
+        )
 
         if row is None:
             raise HTTPException(
-                status_code=404,
-                detail="Moment not found",
+                status_code=404, detail="Moment not found"
             )
 
         old_status = row["moderation_status"]
 
         if old_status == "removed":
             raise HTTPException(
-                status_code=409,
-                detail="Moment already removed",
+                status_code=409, detail="Moment already removed"
             )
 
         if action == "hidden" and old_status == "hidden":
             raise HTTPException(
-                status_code=409,
-                detail="Moment already hidden",
+                status_code=409, detail="Moment already hidden"
             )
 
         db.execute(
@@ -141,9 +176,7 @@ def moderate_moment(
                 "moment_id": moment_id,
                 "admin_id": admin_user_id,
                 "action": "moment_" + action,
-                "old_data": json.dumps({
-                    "moderation_status": old_status,
-                }),
+                "old_data": json.dumps({"moderation_status": old_status}),
                 "new_data": json.dumps({
                     "moderation_status": action,
                     "reason": reason,
@@ -166,8 +199,7 @@ def moderate_moment(
     except Exception:
         db.rollback()
         raise HTTPException(
-            status_code=500,
-            detail="Moderation operation failed",
+            status_code=500, detail="Moderation operation failed"
         )
 
 
@@ -179,11 +211,7 @@ def hide_moment(
     db: Session = Depends(get_db),
 ):
     return moderate_moment(
-        moment_id,
-        "hidden",
-        payload.reason,
-        admin.user_id,
-        db,
+        moment_id, "hidden", payload.reason, admin.user_id, db
     )
 
 
@@ -195,11 +223,7 @@ def remove_moment(
     db: Session = Depends(get_db),
 ):
     return moderate_moment(
-        moment_id,
-        "removed",
-        payload.reason,
-        admin.user_id,
-        db,
+        moment_id, "removed", payload.reason, admin.user_id, db
     )
 
 
@@ -210,25 +234,27 @@ def unhide_moment(
     db: Session = Depends(get_db),
 ):
     try:
-        result = db.execute(
-            text("""
-                UPDATE nex_moments
-                SET moderation_status = 'active',
-                    admin_hidden_at = NULL,
-                    admin_hidden_by = NULL,
-                    admin_moderation_reason = NULL
-                WHERE id = :moment_id
-                  AND moderation_status = 'hidden'
-                RETURNING id
-            """),
-            {"moment_id": moment_id},
-        ).first()
+        result = (
+            db.execute(
+                text("""
+                    UPDATE nex_moments
+                    SET moderation_status = 'active',
+                        admin_hidden_at = NULL,
+                        admin_hidden_by = NULL,
+                        admin_moderation_reason = NULL
+                    WHERE id = :moment_id
+                      AND moderation_status = 'hidden'
+                    RETURNING id
+                """),
+                {"moment_id": moment_id},
+            )
+            .first()
+        )
 
         if result is None:
             db.rollback()
             raise HTTPException(
-                status_code=404,
-                detail="Hidden Moment not found",
+                status_code=404, detail="Hidden Moment not found"
             )
 
         db.execute(
@@ -247,9 +273,7 @@ def unhide_moment(
             {
                 "moment_id": moment_id,
                 "admin_id": admin.user_id,
-                "old_data": json.dumps({
-                    "moderation_status": "hidden",
-                }),
+                "old_data": json.dumps({"moderation_status": "hidden"}),
                 "new_data": json.dumps({
                     "moderation_status": "active",
                     "reason": "Admin unhidden Moment",
@@ -271,35 +295,46 @@ def unhide_moment(
     except Exception:
         db.rollback()
         raise HTTPException(
-            status_code=500,
-            detail="Unhide operation failed",
+            status_code=500, detail="Unhide operation failed"
         )
 
 
+# =========================================================
+# AUDIT LOGS
+# =========================================================
+
 @router.get("/audit-logs")
 def audit_logs(
-    limit: int = Query(default=50, ge=1, le=100),
+    limit: int = Query(
+        default=AUDIT_LOG_LIMIT_DEFAULT,
+        ge=1,
+        le=AUDIT_LOG_LIMIT_MAX,
+    ),
     moment_id: int | None = Query(default=None, ge=1),
     admin=Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    params = {"limit": limit}
+    params: dict = {"limit": limit}
     condition = ""
 
     if moment_id is not None:
         condition = "WHERE moment_id = :moment_id"
         params["moment_id"] = moment_id
 
-    rows = db.execute(
-        text(f"""
-            SELECT id, moment_id, user_id, action,
-                   old_data, new_data, action_at
-            FROM nex_moment_audit_logs
-            {condition}
-            ORDER BY action_at DESC
-            LIMIT :limit
-        """),
-        params,
-    ).mappings().all()
+    rows = (
+        db.execute(
+            text(f"""
+                SELECT id, moment_id, user_id, action,
+                       old_data, new_data, action_at
+                FROM nex_moment_audit_logs
+                {condition}
+                ORDER BY action_at DESC
+                LIMIT :limit
+            """),
+            params,
+        )
+        .mappings()
+        .all()
+    )
 
     return {"items": [dict(row) for row in rows]}

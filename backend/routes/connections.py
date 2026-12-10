@@ -1,46 +1,61 @@
-from datetime import datetime
+# ============================================================
+# USANEX — CONNECTIONS ROUTES
+# File: backend/routes/connections.py
+# ============================================================
+"""
+Follow + connection-request graph.
+
+Two independent graphs live here on purpose:
+
+    Follow       -- one-way, no permissions needed, no code exchange.
+    Connection   -- two-way, requires the receiver to accept.
+
+Connection requests are tracked as `ConnectionRequest` rows with a
+`ConnectionNotification` for each side. Personal categories (friend /
+family) are stored per (viewer, target) pair.
+"""
+
+from __future__ import annotations
+
 import logging
+from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
-from sqlalchemy import or_, func, case
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
 from ..database.database import get_db
 from ..database.models import (
-    User,
-    UserFollow,
+    ChatMessage,
+    ConnectionNotification,
     ConnectionRequest,
     ConnectionVerification,
-    ConnectionNotification,
+    User,
     UserConnection,
     UserConnectionCategory,
-    ChatMessage,
+    UserFollow,
 )
 from .auth import get_current_user_from_request
 
 logger = logging.getLogger(__name__)
 
-
-# ============================================================
-# ROUTER
-# ============================================================
-# redirect_slashes=False → no more 307 loops on /api/connections
-# ============================================================
-
+# `redirect_slashes=False` prevents 307 loops on /api/connections.
 router = APIRouter(
     prefix="/api/connections",
     tags=["Connections"],
     redirect_slashes=False,
 )
 
-
-# ============================================================
-# CONSTANTS
-# ============================================================
-
 VALID_PERSONAL_CATEGORIES = {"friend", "family"}
+CATEGORY_ALIASES = {
+    "friend": "friend",
+    "friends": "friend",
+    "family": "family",
+}
+
+NOTIFICATIONS_PAGE_LIMIT = 100
 
 
 # ============================================================
@@ -56,6 +71,7 @@ class FollowBody(BaseModel):
 
 
 class LegacyFollowBody(BaseModel):
+    """Legacy clients still pass one of several field names."""
     requester_id: Optional[str] = None
     target_user_id: Optional[str] = None
     requester_user_id: Optional[str] = None
@@ -78,26 +94,25 @@ class PersonalCategoryBody(BaseModel):
 
 
 # ============================================================
-# AUTHENTICATION HELPER
+# HELPERS
 # ============================================================
 
 async def get_authenticated_user(request: Request, db: Session):
+    """Resolve the caller or raise 401."""
     user = await get_current_user_from_request(request=request, db=db)
     if user is None:
         raise HTTPException(status_code=401, detail="Authentication required")
     return user
 
 
-# ============================================================
-# CATEGORY HELPER
-# ============================================================
-
 def normalize_personal_category(category: str) -> str:
+    """Canonicalise a personal category value or raise 400."""
     if not category:
         raise HTTPException(status_code=400, detail="Category is required")
+
     value = category.strip().lower()
-    aliases = {"friend": "friend", "friends": "friend", "family": "family"}
-    normalized = aliases.get(value)
+    normalized = CATEGORY_ALIASES.get(value)
+
     if normalized is None:
         raise HTTPException(
             status_code=400,
@@ -106,18 +121,17 @@ def normalize_personal_category(category: str) -> str:
     return normalized
 
 
-# ============================================================
-# CONNECTION HELPER
-# ============================================================
-
 def get_pair_connection(db: Session, user_a_id: int, user_b_id: int):
+    """Return the accepted UserConnection between two users, if any."""
     return (
         db.query(UserConnection)
         .filter(
             UserConnection.status == "connected",
             or_(
-                (UserConnection.user_one_id == user_a_id) & (UserConnection.user_two_id == user_b_id),
-                (UserConnection.user_one_id == user_b_id) & (UserConnection.user_two_id == user_a_id),
+                (UserConnection.user_one_id == user_a_id)
+                & (UserConnection.user_two_id == user_b_id),
+                (UserConnection.user_one_id == user_b_id)
+                & (UserConnection.user_two_id == user_a_id),
             ),
         )
         .order_by(UserConnection.id.desc())
@@ -125,11 +139,8 @@ def get_pair_connection(db: Session, user_a_id: int, user_b_id: int):
     )
 
 
-# ============================================================
-# REQUEST HELPER
-# ============================================================
-
 def get_latest_request(db: Session, sender_id: int, receiver_id: int):
+    """Newest ConnectionRequest from sender -> receiver (any status)."""
     return (
         db.query(ConnectionRequest)
         .filter(
@@ -141,11 +152,8 @@ def get_latest_request(db: Session, sender_id: int, receiver_id: int):
     )
 
 
-# ============================================================
-# NOTIFICATION HELPER
-# ============================================================
-
 def get_latest_notification_for_request(db: Session, request_id: int):
+    """Newest ConnectionNotification that belongs to a specific request."""
     return (
         db.query(ConnectionNotification)
         .filter(ConnectionNotification.connection_request_id == request_id)
@@ -154,11 +162,8 @@ def get_latest_notification_for_request(db: Session, request_id: int):
     )
 
 
-# ============================================================
-# PERSONAL CATEGORY HELPER
-# ============================================================
-
 def get_personal_category(db: Session, user_id: int, connected_user_id: int):
+    """The category one viewer assigned to another user."""
     return (
         db.query(UserConnectionCategory)
         .filter(
@@ -169,11 +174,8 @@ def get_personal_category(db: Session, user_id: int, connected_user_id: int):
     )
 
 
-# ============================================================
-# FOLLOW HELPER
-# ============================================================
-
 def get_follow(db: Session, follower_id: int, following_id: int):
+    """The UserFollow row for follower -> following, if it exists."""
     return (
         db.query(UserFollow)
         .filter(
@@ -185,7 +187,7 @@ def get_follow(db: Session, follower_id: int, following_id: int):
 
 
 # ============================================================
-# FOLLOW USER
+# FOLLOW
 # ============================================================
 
 @router.post("/follow")
@@ -197,58 +199,33 @@ async def follow_user(
     current_user = await get_authenticated_user(request, db)
 
     target_user = (
-        db.query(User)
-        .filter(User.user_id == body.user_id.strip())
-        .first()
+        db.query(User).filter(User.user_id == body.user_id.strip()).first()
     )
-
     if target_user is None:
-        raise HTTPException(
-            status_code=404,
-            detail="User not found"
-        )
+        raise HTTPException(status_code=404, detail="User not found")
 
     if target_user.id == current_user.id:
-        raise HTTPException(
-            status_code=400,
-            detail="You cannot follow yourself"
-        )
+        raise HTTPException(status_code=400, detail="You cannot follow yourself")
 
-    # Check existing follow
-    existing_follow = get_follow(
-        db,
-        current_user.id,
-        target_user.id
-    )
-
+    existing_follow = get_follow(db, current_user.id, target_user.id)
     if existing_follow:
         return {
             "success": True,
             "status": "following",
             "message": "Already following",
-            "user_id": target_user.user_id
+            "user_id": target_user.user_id,
         }
 
     now = datetime.utcnow()
 
     try:
-        # ----------------------------------------------------
-        # CREATE FOLLOW
-        # ----------------------------------------------------
-
         follow = UserFollow(
             follower_id=current_user.id,
             following_id=target_user.id,
             created_at=now,
         )
-
         db.add(follow)
         db.flush()
-
-        # ----------------------------------------------------
-        # CREATE FOLLOW NOTIFICATION
-        # (connection_request_id stays NULL for follows)
-        # ----------------------------------------------------
 
         notif = ConnectionNotification(
             receiver_id=target_user.id,
@@ -260,12 +237,7 @@ async def follow_user(
             is_read=0,
             created_at=now,
         )
-
         db.add(notif)
-
-        # ----------------------------------------------------
-        # COMMIT BOTH RECORDS
-        # ----------------------------------------------------
 
         db.commit()
         db.refresh(follow)
@@ -284,14 +256,17 @@ async def follow_user(
         raise
 
 
-# ============================================================
-# UNFOLLOW USER
-# ============================================================
-
 @router.post("/unfollow")
-async def unfollow_user(body: FollowBody, request: Request, db: Session = Depends(get_db)):
+async def unfollow_user(
+    body: FollowBody,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     current_user = await get_authenticated_user(request, db)
-    target_user = db.query(User).filter(User.user_id == body.user_id.strip()).first()
+
+    target_user = (
+        db.query(User).filter(User.user_id == body.user_id.strip()).first()
+    )
     if target_user is None:
         raise HTTPException(status_code=404, detail="User not found")
     if target_user.id == current_user.id:
@@ -301,76 +276,128 @@ async def unfollow_user(body: FollowBody, request: Request, db: Session = Depend
     if existing_follow:
         db.delete(existing_follow)
         db.commit()
-    return {"success": True, "status": "none", "message": "User unfollowed successfully", "user_id": target_user.user_id}
 
+    return {
+        "success": True,
+        "status": "none",
+        "message": "User unfollowed successfully",
+        "user_id": target_user.user_id,
+    }
 
-# ============================================================
-# FOLLOW STATUS
-# ============================================================
 
 @router.get("/follow-status/{user_id}")
-async def get_follow_status(user_id: str, request: Request, db: Session = Depends(get_db)):
+async def get_follow_status(
+    user_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     current_user = await get_authenticated_user(request, db)
+
     target_user = db.query(User).filter(User.user_id == user_id.strip()).first()
     if target_user is None:
         raise HTTPException(status_code=404, detail="User not found")
+
     if target_user.id == current_user.id:
-        return {"success": True, "is_following": False, "is_self": True, "status": "not_following"}
+        return {
+            "success": True,
+            "is_following": False,
+            "is_self": True,
+            "status": "not_following",
+        }
 
-    existing_follow = get_follow(db, current_user.id, target_user.id)
-    following = existing_follow is not None
-    return {"success": True, "is_following": following, "is_self": False, "status": "following" if following else "not_following"}
+    following = get_follow(db, current_user.id, target_user.id) is not None
+    return {
+        "success": True,
+        "is_following": following,
+        "is_self": False,
+        "status": "following" if following else "not_following",
+    }
 
-
-# ============================================================
-# FOLLOW COUNTS
-# ============================================================
 
 @router.get("/follow-counts/{user_id}")
-async def get_follow_counts(user_id: str, request: Request, db: Session = Depends(get_db)):
+async def get_follow_counts(
+    user_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     await get_authenticated_user(request, db)
+
     target_user = db.query(User).filter(User.user_id == user_id.strip()).first()
     if target_user is None:
         raise HTTPException(status_code=404, detail="User not found")
 
-    followers = db.query(UserFollow).filter(UserFollow.following_id == target_user.id).count()
-    following = db.query(UserFollow).filter(UserFollow.follower_id == target_user.id).count()
+    followers = (
+        db.query(UserFollow)
+        .filter(UserFollow.following_id == target_user.id)
+        .count()
+    )
+    following = (
+        db.query(UserFollow)
+        .filter(UserFollow.follower_id == target_user.id)
+        .count()
+    )
     return {"success": True, "followers": followers, "following": following}
 
 
 # ============================================================
-# SEND CONNECTION REQUEST
+# CONNECTION REQUESTS
 # ============================================================
 
 @router.post("/request")
-@router.post("/request/send")  # Backward-compatible alias
-async def send_connection_request(body: ConnectionRequestBody, request: Request, db: Session = Depends(get_db)):
+@router.post("/request/send")
+async def send_connection_request(
+    body: ConnectionRequestBody,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     current_user = await get_authenticated_user(request, db)
-    target_user = db.query(User).filter(User.user_id == body.user_id.strip()).first()
+
+    target_user = (
+        db.query(User).filter(User.user_id == body.user_id.strip()).first()
+    )
     if target_user is None:
         raise HTTPException(status_code=404, detail="User not found")
     if target_user.id == current_user.id:
-        raise HTTPException(status_code=400, detail="You cannot connect with yourself")
+        raise HTTPException(
+            status_code=400, detail="You cannot connect with yourself"
+        )
 
-    existing_connection = get_pair_connection(db, current_user.id, target_user.id)
+    existing_connection = get_pair_connection(
+        db, current_user.id, target_user.id
+    )
     if existing_connection:
-        personal_category = get_personal_category(db, current_user.id, target_user.id)
+        personal_category = get_personal_category(
+            db, current_user.id, target_user.id
+        )
         return {
             "success": True,
             "status": "connected",
             "message": "Already connected",
-            "category": personal_category.category if personal_category else None,
+            "category": (
+                personal_category.category if personal_category else None
+            ),
         }
 
     outgoing = get_latest_request(db, current_user.id, target_user.id)
     incoming = get_latest_request(db, target_user.id, current_user.id)
 
     if outgoing and outgoing.status == "pending":
-        return {"success": True, "status": "pending_sent", "message": "Connection request already sent", "request_id": outgoing.id}
+        return {
+            "success": True,
+            "status": "pending_sent",
+            "message": "Connection request already sent",
+            "request_id": outgoing.id,
+        }
     if incoming and incoming.status == "pending":
-        return {"success": True, "status": "pending_received", "message": "This user has already sent you a request", "request_id": incoming.id}
+        return {
+            "success": True,
+            "status": "pending_received",
+            "message": "This user has already sent you a request",
+            "request_id": incoming.id,
+        }
 
     now = datetime.utcnow()
+
     if outgoing and outgoing.status == "rejected":
         outgoing.status = "pending"
         outgoing.updated_at = now
@@ -399,14 +426,13 @@ async def send_connection_request(body: ConnectionRequestBody, request: Request,
     db.add(notification)
     db.commit()
 
-    # Send FCM push after the database transaction has committed.
-    # A push failure must not undo or fail the successfully-created request.
+    # FCM is best-effort — a push failure must not undo the request.
     try:
         from ..services.fcm_service import send_push_to_user
 
         await send_push_to_user(
             db=db,
-            user_id=target_user.id,  # Internal User.id, not public User.user_id
+            user_id=target_user.id,
             title="New connection request",
             body=f"{current_user.name or current_user.username} wants to connect with you",
             data={
@@ -417,69 +443,102 @@ async def send_connection_request(body: ConnectionRequestBody, request: Request,
         )
     except ImportError:
         logger.warning(
-            "FCM service is not available; connection request was saved without push notification."
+            "FCM service unavailable; connection request saved without push."
         )
     except Exception:
         logger.exception(
-            "FCM push failed for connection request id=%s; request was still saved.",
+            "FCM push failed for connection request id=%s; request was saved.",
             request_row.id,
         )
 
-    return {"success": True, "status": "pending_sent", "message": "Connection request sent", "request_id": request_row.id, "notification_id": notification.id}
+    return {
+        "success": True,
+        "status": "pending_sent",
+        "message": "Connection request sent",
+        "request_id": request_row.id,
+        "notification_id": notification.id,
+    }
 
-
-# ============================================================
-# LEGACY CONNECTION FOLLOW ROUTE
-# ============================================================
 
 @router.post("/follow-request")
-async def follow_request_compatibility(body: LegacyFollowBody, request: Request, db: Session = Depends(get_db)):
+async def follow_request_compatibility(
+    body: LegacyFollowBody,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Legacy endpoint — forwards to `send_connection_request`."""
     target_id = body.target_user_id or body.target_id
     if not target_id:
-        raise HTTPException(status_code=400, detail="Target user ID is required")
-    return await send_connection_request(ConnectionRequestBody(user_id=target_id), request, db)
+        raise HTTPException(
+            status_code=400, detail="Target user ID is required"
+        )
+    return await send_connection_request(
+        ConnectionRequestBody(user_id=target_id), request, db
+    )
 
-
-# ============================================================
-# ACCEPT REQUEST
-# ============================================================
 
 @router.post("/request/{request_id}/accept")
-async def accept_connection_request(request_id: int, request: Request, db: Session = Depends(get_db)):
+async def accept_connection_request(
+    request_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     current_user = await get_authenticated_user(request, db)
-    connection_request = db.query(ConnectionRequest).filter(ConnectionRequest.id == request_id).first()
+
+    connection_request = (
+        db.query(ConnectionRequest)
+        .filter(ConnectionRequest.id == request_id)
+        .first()
+    )
     if connection_request is None:
         raise HTTPException(status_code=404, detail="Connection request not found")
     if connection_request.receiver_id != current_user.id:
-        raise HTTPException(status_code=403, detail="You cannot accept this request")
+        raise HTTPException(
+            status_code=403, detail="You cannot accept this request"
+        )
 
     if connection_request.status == "accepted":
-        existing_connection = get_pair_connection(db, connection_request.sender_id, connection_request.receiver_id)
-        if existing_connection:
-            return {"success": True, "status": "connected", "message": "Connection already accepted", "connection": True}
-        raise HTTPException(status_code=400, detail="Request was accepted but connection was not found")
+        existing = get_pair_connection(
+            db, connection_request.sender_id, connection_request.receiver_id
+        )
+        if existing:
+            return {
+                "success": True,
+                "status": "connected",
+                "message": "Connection already accepted",
+                "connection": True,
+            }
+        raise HTTPException(
+            status_code=400,
+            detail="Request was accepted but connection was not found",
+        )
 
     if connection_request.status != "pending":
-        raise HTTPException(status_code=400, detail="This request is no longer pending")
+        raise HTTPException(
+            status_code=400, detail="This request is no longer pending"
+        )
 
     now = datetime.utcnow()
     connection_request.status = "accepted"
     connection_request.updated_at = now
-    existing_connection = get_pair_connection(db, connection_request.sender_id, connection_request.receiver_id)
 
+    existing_connection = get_pair_connection(
+        db, connection_request.sender_id, connection_request.receiver_id
+    )
     if existing_connection is None:
-        user_connection = UserConnection(
+        db.add(UserConnection(
             user_one_id=connection_request.sender_id,
             user_two_id=connection_request.receiver_id,
             status="connected",
             created_at=now,
             updated_at=now,
-        )
-        db.add(user_connection)
+        ))
     else:
         existing_connection.updated_at = now
 
-    original_notification = get_latest_notification_for_request(db, connection_request.id)
+    original_notification = get_latest_notification_for_request(
+        db, connection_request.id
+    )
     if original_notification:
         original_notification.is_read = 1
 
@@ -496,9 +555,9 @@ async def accept_connection_request(request_id: int, request: Request, db: Sessi
     db.add(accepted_notification)
     db.commit()
 
-    # FCM push to the original sender
     try:
         from ..services.fcm_service import send_push_to_user
+
         await send_push_to_user(
             db=db,
             user_id=connection_request.sender_id,
@@ -510,41 +569,61 @@ async def accept_connection_request(request_id: int, request: Request, db: Sessi
             },
         )
     except ImportError:
-        logger.warning("FCM service is not available; connection accepted without push notification.")
+        logger.warning(
+            "FCM service unavailable; connection accepted without push."
+        )
     except Exception:
         logger.exception(
             "FCM push failed for accepted connection request id=%s.",
             connection_request.id,
         )
 
-    return {"success": True, "status": "connected", "message": "Connection accepted", "connection": True}
+    return {
+        "success": True,
+        "status": "connected",
+        "message": "Connection accepted",
+        "connection": True,
+    }
 
-
-# ============================================================
-# REJECT REQUEST
-# ============================================================
 
 @router.post("/request/{request_id}/reject")
-async def reject_connection_request(request_id: int, request: Request, db: Session = Depends(get_db)):
+async def reject_connection_request(
+    request_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     current_user = await get_authenticated_user(request, db)
-    connection_request = db.query(ConnectionRequest).filter(ConnectionRequest.id == request_id).first()
+
+    connection_request = (
+        db.query(ConnectionRequest)
+        .filter(ConnectionRequest.id == request_id)
+        .first()
+    )
     if connection_request is None:
         raise HTTPException(status_code=404, detail="Connection request not found")
     if connection_request.receiver_id != current_user.id:
-        raise HTTPException(status_code=403, detail="You cannot reject this request")
+        raise HTTPException(
+            status_code=403, detail="You cannot reject this request"
+        )
 
     if connection_request.status != "pending":
-        return {"success": True, "status": connection_request.status, "message": "Request is no longer pending"}
+        return {
+            "success": True,
+            "status": connection_request.status,
+            "message": "Request is no longer pending",
+        }
 
     now = datetime.utcnow()
     connection_request.status = "rejected"
     connection_request.updated_at = now
 
-    original_notification = get_latest_notification_for_request(db, connection_request.id)
+    original_notification = get_latest_notification_for_request(
+        db, connection_request.id
+    )
     if original_notification:
         original_notification.is_read = 1
 
-    rejected_notification = ConnectionNotification(
+    db.add(ConnectionNotification(
         receiver_id=connection_request.sender_id,
         sender_id=current_user.id,
         connection_request_id=connection_request.id,
@@ -553,22 +632,27 @@ async def reject_connection_request(request_id: int, request: Request, db: Sessi
         encrypted_code=None,
         is_read=0,
         created_at=now,
-    )
-    db.add(rejected_notification)
+    ))
     db.commit()
 
-    return {"success": True, "status": "rejected", "message": "Connection request rejected"}
+    return {
+        "success": True,
+        "status": "rejected",
+        "message": "Connection request rejected",
+    }
 
 
 # ============================================================
 # LEGACY ACCEPT / REJECT
+# (They receive a notification id, not a request id.)
 # ============================================================
 
-# FIX: these legacy routes receive a ConnectionNotification.id
-# (not a ConnectionRequest.id). Resolve the request id first.
-
 @router.post("/accept")
-async def accept_compatibility(body: ActionBody, request: Request, db: Session = Depends(get_db)):
+async def accept_compatibility(
+    body: ActionBody,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     notification = (
         db.query(ConnectionNotification)
         .filter(ConnectionNotification.id == body.notification_id)
@@ -583,7 +667,11 @@ async def accept_compatibility(body: ActionBody, request: Request, db: Session =
 
 
 @router.post("/reject")
-async def reject_compatibility(body: ActionBody, request: Request, db: Session = Depends(get_db)):
+async def reject_compatibility(
+    body: ActionBody,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     notification = (
         db.query(ConnectionNotification)
         .filter(ConnectionNotification.id == body.notification_id)
@@ -598,12 +686,16 @@ async def reject_compatibility(body: ActionBody, request: Request, db: Session =
 
 
 # ============================================================
-# CONNECTION REQUESTS
+# LISTS
 # ============================================================
 
 @router.get("/requests")
-async def get_connection_requests(request: Request, db: Session = Depends(get_db)):
+async def get_connection_requests(
+    request: Request,
+    db: Session = Depends(get_db),
+):
     current_user = await get_authenticated_user(request, db)
+
     rows = (
         db.query(ConnectionRequest)
         .filter(
@@ -631,71 +723,47 @@ async def get_connection_requests(request: Request, db: Session = Depends(get_db
             "status": row.status,
             "created_at": row.created_at.isoformat() if row.created_at else None,
         })
+
     return {"success": True, "requests": result}
 
-
-# ============================================================
-# NOTIFICATIONS
-# ============================================================
 
 @router.get("/notifications")
 async def get_connection_notifications(
     request: Request,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     current_user = await get_authenticated_user(request, db)
 
     rows = (
         db.query(ConnectionNotification)
-        .filter(
-            ConnectionNotification.receiver_id == current_user.id
-        )
+        .filter(ConnectionNotification.receiver_id == current_user.id)
         .order_by(ConnectionNotification.id.desc())
-        .limit(100)
+        .limit(NOTIFICATIONS_PAGE_LIMIT)
         .all()
     )
 
     result = []
-
     for row in rows:
-
-        sender = (
-            db.query(User)
-            .filter(User.id == row.sender_id)
-            .first()
-        )
-
+        sender = db.query(User).filter(User.id == row.sender_id).first()
         if sender is None:
             continue
 
         request_row = None
-
         if row.connection_request_id is not None:
             request_row = (
                 db.query(ConnectionRequest)
-                .filter(
-                    ConnectionRequest.id == row.connection_request_id
-                )
+                .filter(ConnectionRequest.id == row.connection_request_id)
                 .first()
             )
 
         if row.notification_type == "connection_request":
-            message = (
-                f"Request sent by @{sender.username} "
-                f"({sender.user_id})"
-            )
+            message = f"Request sent by @{sender.username} ({sender.user_id})"
         elif row.notification_type == "connection_accepted":
-            message = (
-                f"@{sender.username} accepted your connection request."
-            )
+            message = f"@{sender.username} accepted your connection request."
         elif row.notification_type == "connection_rejected":
-            message = (
-                f"@{sender.username} rejected your connection request."
-            )
+            message = f"@{sender.username} rejected your connection request."
         elif row.notification_type == "follow":
-            message = (
-                f"@{sender.username} started following you."
-            )
+            message = f"@{sender.username} started following you."
         else:
             message = "You have a new notification."
 
@@ -711,45 +779,40 @@ async def get_connection_notifications(
             "sender_profile_picture": sender.profile_photo,
             "message": message,
             "connection_request_id": (
-                request_row.id
-                if request_row
-                else row.connection_request_id
+                request_row.id if request_row else row.connection_request_id
             ),
             "request_id": (
-                request_row.id
-                if request_row
-                else row.connection_request_id
+                request_row.id if request_row else row.connection_request_id
             ),
             "is_read": bool(row.is_read),
             "created_at": (
-                row.created_at.isoformat()
-                if row.created_at
-                else None
+                row.created_at.isoformat() if row.created_at else None
             ),
         })
 
-    return {
-        "success": True,
-        "notifications": result
-    }
+    return {"success": True, "notifications": result}
 
-
-# ============================================================
-# LEGACY NOTIFICATIONS
-# ============================================================
 
 @router.get("/all")
-async def get_all_notifications(request: Request, db: Session = Depends(get_db)):
+async def get_all_notifications(
+    request: Request,
+    db: Session = Depends(get_db),
+):
     return await get_connection_notifications(request, db)
 
 
 # ============================================================
-# MARK NOTIFICATION READ
+# NOTIFICATION READ
 # ============================================================
 
 @router.post("/notifications/read")
-async def mark_notification_read(body: NotificationReadBody, request: Request, db: Session = Depends(get_db)):
+async def mark_notification_read(
+    body: NotificationReadBody,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     current_user = await get_authenticated_user(request, db)
+
     notification = (
         db.query(ConnectionNotification)
         .filter(
@@ -767,7 +830,11 @@ async def mark_notification_read(body: NotificationReadBody, request: Request, d
 
 
 @router.post("/read")
-async def mark_read_compatibility(body: NotificationReadBody, request: Request, db: Session = Depends(get_db)):
+async def mark_read_compatibility(
+    body: NotificationReadBody,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     return await mark_notification_read(body, request, db)
 
 
@@ -776,68 +843,101 @@ async def mark_read_compatibility(body: NotificationReadBody, request: Request, 
 # ============================================================
 
 @router.post("/category")
-async def set_personal_category(body: PersonalCategoryBody, request: Request, db: Session = Depends(get_db)):
+async def set_personal_category(
+    body: PersonalCategoryBody,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     current_user = await get_authenticated_user(request, db)
-    connected_user = db.query(User).filter(User.user_id == body.connected_user_id.strip()).first()
+
+    connected_user = (
+        db.query(User)
+        .filter(User.user_id == body.connected_user_id.strip())
+        .first()
+    )
     if connected_user is None:
         raise HTTPException(status_code=404, detail="Connected user not found")
     if connected_user.id == current_user.id:
-        raise HTTPException(status_code=400, detail="You cannot categorize yourself")
+        raise HTTPException(
+            status_code=400, detail="You cannot categorize yourself"
+        )
 
     connection = get_pair_connection(db, current_user.id, connected_user.id)
     if connection is None:
-        raise HTTPException(status_code=403, detail="You can categorize only a connected user")
+        raise HTTPException(
+            status_code=403, detail="You can categorize only a connected user"
+        )
 
     category = normalize_personal_category(body.category)
     now = datetime.utcnow()
-    existing_category = get_personal_category(db, current_user.id, connected_user.id)
 
-    if existing_category:
-        existing_category.category = category
-        existing_category.updated_at = now
+    existing = get_personal_category(db, current_user.id, connected_user.id)
+    if existing:
+        existing.category = category
+        existing.updated_at = now
     else:
-        existing_category = UserConnectionCategory(
+        db.add(UserConnectionCategory(
             user_id=current_user.id,
             connected_user_id=connected_user.id,
             category=category,
             created_at=now,
             updated_at=now,
-        )
-        db.add(existing_category)
+        ))
 
     db.commit()
-    return {"success": True, "message": "Personal category updated", "connected_user_id": connected_user.user_id, "category": category}
+    return {
+        "success": True,
+        "message": "Personal category updated",
+        "connected_user_id": connected_user.user_id,
+        "category": category,
+    }
 
-
-# ============================================================
-# REMOVE PERSONAL CATEGORY
-# ============================================================
 
 @router.delete("/category/{connected_user_id}")
-async def remove_personal_category(connected_user_id: str, request: Request, db: Session = Depends(get_db)):
+async def remove_personal_category(
+    connected_user_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     current_user = await get_authenticated_user(request, db)
-    connected_user = db.query(User).filter(User.user_id == connected_user_id.strip()).first()
+
+    connected_user = (
+        db.query(User)
+        .filter(User.user_id == connected_user_id.strip())
+        .first()
+    )
     if connected_user is None:
         raise HTTPException(status_code=404, detail="User not found")
 
-    existing_category = get_personal_category(db, current_user.id, connected_user.id)
-    if existing_category:
-        db.delete(existing_category)
+    existing = get_personal_category(db, current_user.id, connected_user.id)
+    if existing:
+        db.delete(existing)
         db.commit()
 
-    return {"success": True, "message": "Personal category removed", "connected_user_id": connected_user.user_id, "category": None}
+    return {
+        "success": True,
+        "message": "Personal category removed",
+        "connected_user_id": connected_user.user_id,
+        "category": None,
+    }
 
 
 # ============================================================
 # HOME CONNECTIONS
 # ============================================================
 
+# ============================================================
+# HOME CONNECTIONS
+# ============================================================
 
-@router.get("")
 @router.get("/")
-async def get_connections(request: Request, db: Session = Depends(get_db)):
+async def get_connections(
+    request: Request,
+    db: Session = Depends(get_db),
+):
     current_user = await get_authenticated_user(request, db)
 
+    # Fetch all connected relationships in one query
     rows = (
         db.query(UserConnection)
         .filter(
@@ -888,12 +988,13 @@ async def get_connections(request: Request, db: Session = Depends(get_db)):
         )
         .all()
     )
+
     category_map = {
         item.connected_user_id: item.category
         for item in category_rows
     }
 
-    # Fetch latest message times only for connected users
+    # Fetch latest message times for connected users
     other_user_id = case(
         (ChatMessage.sender_id == current_user.id, ChatMessage.receiver_id),
         else_=ChatMessage.sender_id,
@@ -941,6 +1042,7 @@ async def get_connections(request: Request, db: Session = Depends(get_db)):
         for item in unread_rows
     }
 
+    # Build final connections response
     users = []
 
     for other_id, connection_created_at in connection_entries:
@@ -974,8 +1076,12 @@ async def get_connections(request: Request, db: Session = Depends(get_db)):
             ),
         })
 
-    return {"success": True, "users": users, "connections": users}
-    
+    return {
+        "success": True,
+        "users": users,
+        "connections": users,
+    }
+
         
 
 @router.post("/request/cancel")
@@ -986,7 +1092,10 @@ async def cancel_connection_request(
 ):
     """Sender cancels their own pending outgoing request."""
     current_user = await get_authenticated_user(request, db)
-    target_user = db.query(User).filter(User.user_id == body.user_id.strip()).first()
+
+    target_user = (
+        db.query(User).filter(User.user_id == body.user_id.strip()).first()
+    )
     if target_user is None:
         raise HTTPException(status_code=404, detail="User not found")
 
@@ -1003,7 +1112,7 @@ async def cancel_connection_request(
 
     notif = get_latest_notification_for_request(db, outgoing.id)
     if notif is not None and hasattr(notif, "is_read"):
-        notif.is_read = 1     # FIX: int (was `True` — inconsistent with every other write)
+        notif.is_read = 1
 
     db.commit()
 

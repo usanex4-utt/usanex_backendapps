@@ -1,4 +1,17 @@
+# =========================================================
+# USANEX — ADMIN NEXA DOCUMENT MANAGEMENT
 # backend/routes/admin_nexa.py
+# =========================================================
+"""
+Admin endpoints for the RAG knowledge base.
+
+`/api/admin/nexa/documents` supports listing, uploading, and deleting
+sources. Only `.pdf` and `.txt` files are accepted; each upload is
+chunked and embedded before the response returns.
+"""
+
+from __future__ import annotations
+
 import logging
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
@@ -11,8 +24,13 @@ from backend.routes.admin_auth import get_current_admin
 from backend.services.rag import RAGAgent, vector_store
 
 logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/admin/nexa", tags=["Admin NEXA"])
+
+# Module-scoped agent — its constructor is stateless.
 _agent = RAGAgent()
+
+_ALLOWED_EXTENSIONS = (".pdf", ".txt")
 
 
 @router.get("/documents")
@@ -36,8 +54,7 @@ async def upload_document(
     if not file.filename:
         raise HTTPException(status_code=400, detail="Filename is required")
 
-    name = file.filename.lower()
-    if not name.endswith((".pdf", ".txt")):
+    if not file.filename.lower().endswith(_ALLOWED_EXTENSIONS):
         raise HTTPException(
             status_code=400,
             detail="Only .pdf and .txt files are supported",

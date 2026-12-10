@@ -1,8 +1,22 @@
+"""
+Synchronous single-token push helper.
+
+This is the *legacy* path — every in-app flow currently uses
+`fcm_service.send_push_to_user` (which fans out to all devices of a
+user and prunes dead tokens). Kept for any external caller that still
+imports it; consider removing if grep shows no usage.
+"""
+
+from __future__ import annotations
 
 import logging
+from typing import Optional
+
 from firebase_admin import messaging
 
 logger = logging.getLogger(__name__)
+
+ANDROID_CHANNEL_ID = "usanex_default_v2"
 
 
 def send_chat_push_notification(
@@ -10,14 +24,15 @@ def send_chat_push_notification(
     sender_name: str,
     message_text: str,
     chat_type: str = "chat",
-    sender_id: str = None,
-    peer_id: str = None,
-):
+    sender_id: Optional[str] = None,
+    peer_id: Optional[str] = None,
+) -> Optional[str]:
     """
-    Send push notification via Firebase Cloud Messaging.
-    chat_type: "chat" (normal) or "couple" (couple chat)
-    """
+    Send one FCM message to a single device token.
 
+    Returns the FCM message ID on success, None on any failure (including
+    "no token"). Never raises.
+    """
     if not receiver_fcm_token:
         return None
 
@@ -42,25 +57,20 @@ def send_chat_push_notification(
                 priority="high",
                 notification=messaging.AndroidNotification(
                     sound="default",
-                    channel_id="usanex_default_v2",
+                    channel_id=ANDROID_CHANNEL_ID,
                 ),
             ),
             apns=messaging.APNSConfig(
                 payload=messaging.APNSPayload(
-                    aps=messaging.Aps(
-                        sound="default",
-                        badge=1,
-                    ),
+                    aps=messaging.Aps(sound="default", badge=1)
                 ),
             ),
         )
 
         response = messaging.send(message)
-
         logger.info("FCM push sent: %s", response)
-
         return response
 
-    except Exception as e:
-        logger.error("FCM push failed: %s", e)
+    except Exception as exc:
+        logger.error("FCM push failed: %s", exc)
         return None

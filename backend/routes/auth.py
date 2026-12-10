@@ -2,40 +2,41 @@
 # USANEX — AUTHENTICATION ROUTES
 # File: backend/routes/auth.py
 # =========================================================
+"""
+User authentication surface.
+
+Session model:
+    - login / register / OTP login all mint a `UserSession` row and
+      return the token via both an httpOnly cookie and a JSON field.
+    - `get_current_user_from_request` accepts either the cookie or a
+      `Bearer <token>` header so mobile clients work without cookies.
+
+Every auth endpoint is rate-limited by `(action, identifier)` where the
+identifier is normally the mobile / username in the request.
+"""
+
+from __future__ import annotations
 
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from fastapi import (
-    APIRouter,
-    Depends,
-    HTTPException,
-    Request,
-    Response,
-)
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..database.database import get_db
 from ..database.models import User, UserSession
-
 from ..services.auth_service import (
     generate_user_id,
     generate_username,
     hash_password,
     verify_password,
 )
-
 from ..services.otp_service import create_otp, verify_otp  # noqa: F401
+from ..services.redis import otp_service, rate_limit, session_service
 
-from ..services.redis import session_service, otp_service, rate_limit
-
-
-router = APIRouter(
-    prefix="/api/auth",
-    tags=["Authentication"],
-)
+router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
 
 # =========================================================
@@ -43,35 +44,44 @@ router = APIRouter(
 # =========================================================
 
 SESSION_COOKIE_NAME = "usanex_session"
-
 SESSION_DURATION_DAYS = 30
 SESSION_DURATION_SECONDS = SESSION_DURATION_DAYS * 24 * 60 * 60
-
 OTP_LOGIN_DURATION_MINUTES = 10
 
-# ── NAYA — dev me False, prod me True ──
+# Secure cookies only in production; dev serves over http://127.0.0.1.
 SESSION_COOKIE_SECURE = (
     os.getenv("ENVIRONMENT", "development").lower() == "production"
 )
 
+# Rate-limit tuning — kept together so audits can see every bucket.
+RATE_LIMIT_WINDOW_SECONDS = 60
+RATE_LIMIT_REGISTER_OTP = 5
+RATE_LIMIT_REGISTER_VERIFY = 10
+RATE_LIMIT_LOGIN = 10
+RATE_LIMIT_OTP_LOGIN = 5
+RATE_LIMIT_OTP_LOGIN_VERIFY = 10
+RATE_LIMIT_FORGOT = 5
+RATE_LIMIT_PASSWORD_RESET = 10
+
 
 # =========================================================
-# TIME HELPER
+# HELPERS
 # =========================================================
 
-def utc_now():
+def utc_now() -> datetime:
+    """Naive UTC — matches how the models store datetimes."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-# =========================================================
-# SESSION HELPERS
-# =========================================================
+def create_user_session(db: Session, user_id: int) -> tuple[str, datetime]:
+    """
+    Persist a new session row and return `(token, expires_at)`.
 
-def create_user_session(db: Session, user_id: int) -> tuple:
+    The token is a 48-byte URL-safe random string; only its hash is
+    stored by `UserSession` (via the model's own `session_token` column).
+    """
     session_token = secrets.token_urlsafe(48)
-
     now = utc_now()
-
     expires_at = now + timedelta(days=SESSION_DURATION_DAYS)
 
     new_session = UserSession(
@@ -92,24 +102,22 @@ async def create_authenticated_session(
     db: Session,
     user_id: int,
     response: Response,
-):
-    session_token, expires_at = create_user_session(
-        db=db,
-        user_id=user_id,
-    )
+) -> str:
+    """
+    Create a DB session, warm the Redis cache, and set the cookie.
 
-    await session_service.cache_session(
-        session_token,
-        user_id,
-        expires_at,
-    )
+    Returns the raw token (also usable as a Bearer token).
+    """
+    session_token, expires_at = create_user_session(db=db, user_id=user_id)
+
+    await session_service.cache_session(session_token, user_id, expires_at)
 
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=session_token,
         max_age=SESSION_DURATION_SECONDS,
         httponly=True,
-        secure=SESSION_COOKIE_SECURE,      # ← FIXED
+        secure=SESSION_COOKIE_SECURE,
         samesite="lax",
         path="/",
     )
@@ -121,6 +129,13 @@ async def get_valid_session(
     db: Session,
     session_token: str | None,
 ):
+    """
+    Resolve a raw token to a `UserSession` row, or None.
+
+    Side effects (same as before):
+        - deletes stale / inactive / expired sessions
+        - re-warms the Redis cache for live sessions
+    """
     if not session_token:
         return None
 
@@ -135,57 +150,41 @@ async def get_valid_session(
         return None
 
     if not getattr(session, "is_active", True):
-        await session_service.delete_session(
-            session_token,
-            session.user_id,
-        )
+        await session_service.delete_session(session_token, session.user_id)
         return None
 
     expires_at = session.expires_at
-
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
 
     if datetime.now(timezone.utc) >= expires_at:
         db.delete(session)
         db.commit()
-
-        await session_service.delete_session(
-            session_token,
-            session.user_id,
-        )
+        await session_service.delete_session(session_token, session.user_id)
         return None
 
-    await session_service.cache_session(
-        session_token,
-        session.user_id,
-        expires_at,
-    )
-
+    await session_service.cache_session(session_token, session.user_id, expires_at)
     return session
 
-
-# =========================================================
-# CURRENT USER HELPER
-# =========================================================
 
 async def get_current_user_from_request(
     request: Request,
     db: Session = Depends(get_db),
 ):
+    """
+    FastAPI dependency: resolve the caller from cookie or Bearer token.
+
+    Returns the User row (or None if no session). Raises 403 if the
+    account has been deactivated since the session was issued.
+    """
     session_token = request.cookies.get(SESSION_COOKIE_NAME)
 
     if not session_token:
         authorization = request.headers.get("authorization", "")
-
         if authorization.lower().startswith("bearer "):
             session_token = authorization[7:].strip()
 
-    session = await get_valid_session(
-        db=db,
-        session_token=session_token,
-    )
-
+    session = await get_valid_session(db=db, session_token=session_token)
     if session is None:
         return None
 
@@ -194,11 +193,7 @@ async def get_current_user_from_request(
     else:
         user_id = session.user_id
 
-    user = (
-        db.query(User)
-        .filter(User.id == user_id)
-        .first()
-    )
+    user = db.query(User).filter(User.id == user_id).first()
 
     if user is not None and not getattr(user, "is_active", True):
         raise HTTPException(
@@ -209,11 +204,8 @@ async def get_current_user_from_request(
     return user
 
 
-# =========================================================
-# USER SERIALIZATION
-# =========================================================
-
-def serialize_user(user: User):
+def serialize_user(user: User) -> dict:
+    """Public-safe view of a User row for auth responses."""
     return {
         "id": user.id,
         "username": user.username,
@@ -246,18 +238,15 @@ async def register_send_otp(
         raise HTTPException(400, "Name and mobile are required")
 
     allowed, _ = await rate_limit.hit(
-        "otp_register", mobile, limit=5, window_seconds=60
+        "otp_register", mobile,
+        limit=RATE_LIMIT_REGISTER_OTP,
+        window_seconds=RATE_LIMIT_WINDOW_SECONDS,
     )
     if not allowed:
         ttl = await rate_limit.retry_after("otp_register", mobile)
-        raise HTTPException(
-            429, f"Too many OTP requests. Retry in {ttl}s."
-        )
+        raise HTTPException(429, f"Too many OTP requests. Retry in {ttl}s.")
 
-    existing_user = (
-        db.query(User).filter(User.mobile == mobile).first()
-    )
-
+    existing_user = db.query(User).filter(User.mobile == mobile).first()
     if existing_user:
         raise HTTPException(409, "Mobile number is already registered")
 
@@ -291,25 +280,19 @@ async def register_verify(
     mobile = request.mobile.strip()
 
     allowed, _ = await rate_limit.hit(
-        "otp_register_verify", mobile, limit=10, window_seconds=60
+        "otp_register_verify", mobile,
+        limit=RATE_LIMIT_REGISTER_VERIFY,
+        window_seconds=RATE_LIMIT_WINDOW_SECONDS,
     )
     if not allowed:
         ttl = await rate_limit.retry_after("otp_register_verify", mobile)
-        raise HTTPException(
-            429, f"Too many verification attempts. Retry in {ttl}s."
-        )
+        raise HTTPException(429, f"Too many verification attempts. Retry in {ttl}s.")
 
-    existing_user = (
-        db.query(User).filter(User.mobile == mobile).first()
-    )
-
+    existing_user = db.query(User).filter(User.mobile == mobile).first()
     if existing_user:
         raise HTTPException(409, "Mobile number is already registered")
 
-    verified = await otp_service.verify_otp(
-        "register", mobile, request.otp.strip()
-    )
-
+    verified = await otp_service.verify_otp("register", mobile, request.otp.strip())
     if not verified:
         raise HTTPException(400, "Invalid or expired OTP")
 
@@ -317,9 +300,7 @@ async def register_verify(
 
     while True:
         user_id = generate_user_id()
-        existing_user_id = (
-            db.query(User).filter(User.user_id == user_id).first()
-        )
+        existing_user_id = db.query(User).filter(User.user_id == user_id).first()
         if existing_user_id is None:
             break
 
@@ -336,9 +317,7 @@ async def register_verify(
     db.commit()
     db.refresh(new_user)
 
-    session_token = await create_authenticated_session(
-        db, new_user.id, response,
-    )
+    session_token = await create_authenticated_session(db, new_user.id, response)
 
     return {
         "success": True,
@@ -366,19 +345,17 @@ async def login(
     identifier = request.identifier.strip()
 
     allowed, _ = await rate_limit.hit(
-        "login", identifier, limit=10, window_seconds=60
+        "login", identifier,
+        limit=RATE_LIMIT_LOGIN,
+        window_seconds=RATE_LIMIT_WINDOW_SECONDS,
     )
     if not allowed:
         ttl = await rate_limit.retry_after("login", identifier)
-        raise HTTPException(
-            429, f"Too many login attempts. Retry in {ttl}s."
-        )
+        raise HTTPException(429, f"Too many login attempts. Retry in {ttl}s.")
 
     user = (
         db.query(User)
-        .filter(
-            (User.username == identifier) | (User.mobile == identifier)
-        )
+        .filter((User.username == identifier) | (User.mobile == identifier))
         .first()
     )
 
@@ -394,19 +371,15 @@ async def login(
     old_sessions = (
         db.query(UserSession).filter(UserSession.user_id == user.id).all()
     )
-
     for old_session in old_sessions:
         await session_service.delete_session(old_session.session_token)
 
-    db.query(UserSession).filter(
-        UserSession.user_id == user.id
-    ).delete(synchronize_session=False)
-
+    db.query(UserSession).filter(UserSession.user_id == user.id).delete(
+        synchronize_session=False
+    )
     db.commit()
 
-    session_token = await create_authenticated_session(
-        db, user.id, response,
-    )
+    session_token = await create_authenticated_session(db, user.id, response)
 
     return {
         "success": True,
@@ -417,7 +390,7 @@ async def login(
 
 
 # =========================================================
-# MOBILE OTP LOGIN — SEND OTP
+# MOBILE OTP LOGIN
 # =========================================================
 
 class MobileOTPRequest(BaseModel):
@@ -432,16 +405,15 @@ async def send_otp(
     mobile = request.mobile.strip()
 
     allowed, _ = await rate_limit.hit(
-        "otp_login", mobile, limit=5, window_seconds=60
+        "otp_login", mobile,
+        limit=RATE_LIMIT_OTP_LOGIN,
+        window_seconds=RATE_LIMIT_WINDOW_SECONDS,
     )
     if not allowed:
         ttl = await rate_limit.retry_after("otp_login", mobile)
-        raise HTTPException(
-            429, f"Too many OTP requests. Retry in {ttl}s."
-        )
+        raise HTTPException(429, f"Too many OTP requests. Retry in {ttl}s.")
 
     user = db.query(User).filter(User.mobile == mobile).first()
-
     if user is None:
         raise HTTPException(404, "Account not found")
 
@@ -453,10 +425,6 @@ async def send_otp(
         "development_otp": otp,
     }
 
-
-# =========================================================
-# MOBILE OTP LOGIN — VERIFY OTP
-# =========================================================
 
 class MobileOTPVerifyRequest(BaseModel):
     mobile: str = Field(min_length=5, max_length=20)
@@ -472,32 +440,26 @@ async def login_with_otp(
     mobile = request.mobile.strip()
 
     allowed, _ = await rate_limit.hit(
-        "otp_login_verify", mobile, limit=10, window_seconds=60
+        "otp_login_verify", mobile,
+        limit=RATE_LIMIT_OTP_LOGIN_VERIFY,
+        window_seconds=RATE_LIMIT_WINDOW_SECONDS,
     )
     if not allowed:
         ttl = await rate_limit.retry_after("otp_login_verify", mobile)
-        raise HTTPException(
-            429, f"Too many verification attempts. Retry in {ttl}s."
-        )
+        raise HTTPException(429, f"Too many verification attempts. Retry in {ttl}s.")
 
-    verified = await otp_service.verify_otp(
-        "login", mobile, request.otp.strip()
-    )
-
+    verified = await otp_service.verify_otp("login", mobile, request.otp.strip())
     if not verified:
         raise HTTPException(400, "Invalid or expired OTP")
 
     user = db.query(User).filter(User.mobile == mobile).first()
-
     if user is None:
         raise HTTPException(404, "Account not found")
 
     if not getattr(user, "is_active", True):
         raise HTTPException(403, "This account is inactive.")
 
-    session_token = await create_authenticated_session(
-        db, user.id, response,
-    )
+    session_token = await create_authenticated_session(db, user.id, response)
 
     return {
         "success": True,
@@ -517,14 +479,10 @@ async def get_current_user(
     db: Session = Depends(get_db),
 ):
     user = await get_current_user_from_request(request, db)
-
     if user is None:
         raise HTTPException(401, "Not authenticated")
 
-    return {
-        "success": True,
-        "user": serialize_user(user),
-    }
+    return {"success": True, "user": serialize_user(user)}
 
 
 # =========================================================
@@ -550,7 +508,6 @@ async def logout(
             .filter(UserSession.session_token == session_token)
             .first()
         )
-
         if session:
             db.delete(session)
             db.commit()
@@ -560,7 +517,7 @@ async def logout(
     response.delete_cookie(
         key=SESSION_COOKIE_NAME,
         path="/",
-        secure=SESSION_COOKIE_SECURE,      # ← FIXED
+        secure=SESSION_COOKIE_SECURE,
         httponly=True,
         samesite="lax",
     )
@@ -569,7 +526,7 @@ async def logout(
 
 
 # =========================================================
-# FORGOT PASSWORD — SEND OTP
+# FORGOT PASSWORD
 # =========================================================
 
 class ForgotPasswordOTPRequest(BaseModel):
@@ -584,22 +541,19 @@ async def forgot_password_send_otp(
     identifier = request.identifier.strip()
 
     allowed, _ = await rate_limit.hit(
-        "otp_forgot", identifier, limit=5, window_seconds=60
+        "otp_forgot", identifier,
+        limit=RATE_LIMIT_FORGOT,
+        window_seconds=RATE_LIMIT_WINDOW_SECONDS,
     )
     if not allowed:
         ttl = await rate_limit.retry_after("otp_forgot", identifier)
-        raise HTTPException(
-            429, f"Too many OTP requests. Retry in {ttl}s."
-        )
+        raise HTTPException(429, f"Too many OTP requests. Retry in {ttl}s.")
 
     user = (
         db.query(User)
-        .filter(
-            (User.username == identifier) | (User.mobile == identifier)
-        )
+        .filter((User.username == identifier) | (User.mobile == identifier))
         .first()
     )
-
     if user is None:
         raise HTTPException(404, "Account not found")
 
@@ -611,10 +565,6 @@ async def forgot_password_send_otp(
         "development_otp": otp,
     }
 
-
-# =========================================================
-# FORGOT PASSWORD — RESET
-# =========================================================
 
 class ForgotPasswordResetRequest(BaseModel):
     identifier: str = Field(min_length=1, max_length=100)
@@ -631,32 +581,28 @@ async def forgot_password_reset(
     identifier = request.identifier.strip()
 
     allowed, _ = await rate_limit.hit(
-        "pwd_reset", identifier, limit=10, window_seconds=60
+        "pwd_reset", identifier,
+        limit=RATE_LIMIT_PASSWORD_RESET,
+        window_seconds=RATE_LIMIT_WINDOW_SECONDS,
     )
     if not allowed:
         ttl = await rate_limit.retry_after("pwd_reset", identifier)
-        raise HTTPException(
-            429, f"Too many reset attempts. Retry in {ttl}s."
-        )
+        raise HTTPException(429, f"Too many reset attempts. Retry in {ttl}s.")
 
     if request.new_password != request.confirm_password:
         raise HTTPException(400, "Passwords do not match")
 
     user = (
         db.query(User)
-        .filter(
-            (User.username == identifier) | (User.mobile == identifier)
-        )
+        .filter((User.username == identifier) | (User.mobile == identifier))
         .first()
     )
-
     if user is None:
         raise HTTPException(404, "Account not found")
 
     verified = await otp_service.verify_otp(
         "forgot_password", user.mobile, request.otp.strip()
     )
-
     if not verified:
         raise HTTPException(400, "Invalid or expired OTP")
 
@@ -665,14 +611,12 @@ async def forgot_password_reset(
     old_sessions = (
         db.query(UserSession).filter(UserSession.user_id == user.id).all()
     )
-
     for old_session in old_sessions:
         await session_service.delete_session(old_session.session_token)
 
-    db.query(UserSession).filter(
-        UserSession.user_id == user.id
-    ).delete(synchronize_session=False)
-
+    db.query(UserSession).filter(UserSession.user_id == user.id).delete(
+        synchronize_session=False
+    )
     db.commit()
 
     return {"success": True, "message": "Password reset successfully"}

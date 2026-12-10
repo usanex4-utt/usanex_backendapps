@@ -1,18 +1,21 @@
-# backend/services/redis/__init__.py
-from . import keys
-from . import session_service
-from . import otp_service
-from . import presence_service
-from . import message_cache
-from . import idempotency
-from . import rate_limit
+"""Redis-backed infrastructure services."""
+
+from . import (
+    idempotency,
+    keys,
+    message_cache,
+    otp_service,
+    presence_service,
+    rate_limit,
+    session_service,
+)
 
 __all__ = [
+    "idempotency",
     "keys",
-    "session_service",
+    "message_cache",
     "otp_service",
     "presence_service",
-    "message_cache",
-    "idempotency",
     "rate_limit",
+    "session_service",
 ]

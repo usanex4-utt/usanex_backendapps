@@ -1,23 +1,14 @@
 # backend/schemas/common.py
-"""Shared base classes for all schemas."""
 
-from pydantic import BaseModel, ConfigDict
-
+from pydantic import BaseModel
+from typing import Optional, Any
 
 class BaseSchema(BaseModel):
-    """
-    Base for every schema.
-    - from_attributes=True → direct ORM (SQLAlchemy) → Pydantic conversion
-    - extra="ignore"        → unknown keys silently dropped
-    """
+    class Config:
+        from_attributes = True
 
-    model_config = ConfigDict(
-        from_attributes=True,
-        extra="ignore",
-        str_strip_whitespace=True,
-    )
-
-
+# 👇 Ye add karo (ya agar pehle se kisi aur naam se hai to usse rename karo)
 class MessageResponse(BaseSchema):
-    """Generic `{"message": "..."}` response."""
     message: str
+    success: bool = True
+    data: Optional[Any] = None

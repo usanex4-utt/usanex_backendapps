@@ -1,6 +1,15 @@
-# =========================================================
-# USANEX — OTP SERVICE
-# =========================================================
+"""
+Database-backed OTP service.
+
+Kept parallel to `services/redis/otp_service.py` so call sites can
+choose between persistent (DB) and ephemeral (Redis) OTP storage.
+The DB variant survives Redis flushes and is used for flows where OTP
+delivery must be auditable.
+
+Storage format for `otp_hash`: `"<hex salt>:<hex pbkdf2 digest>"`.
+"""
+
+from __future__ import annotations
 
 import hashlib
 import secrets
@@ -10,9 +19,9 @@ from sqlalchemy.orm import Session
 
 from ..database.models import OTPVerification
 
-
 OTP_TTL_MINUTES = 10
 OTP_MAX_ATTEMPTS = 5
+OTP_DIGITS = 6
 OTP_HASH_ITERATIONS = 100_000
 
 
@@ -29,7 +38,7 @@ def _store(salt: str, digest: str) -> str:
     return f"{salt}:{digest}"
 
 
-def _split(stored: str) -> tuple[str, str] | tuple[None, None]:
+def _split(stored: str) -> tuple[str | None, str | None]:
     try:
         salt, digest = stored.split(":", 1)
         return salt, digest
@@ -38,8 +47,12 @@ def _split(stored: str) -> tuple[str, str] | tuple[None, None]:
 
 
 def create_otp(db: Session, identifier: str, purpose: str) -> str:
-    """Invalidate previous codes, issue a fresh 6-digit OTP."""
+    """
+    Invalidate previous unused codes for (identifier, purpose) and issue
+    a fresh 6-digit OTP.
 
+    Returns the plaintext OTP — caller is responsible for delivery.
+    """
     db.query(OTPVerification).filter(
         OTPVerification.identifier == identifier,
         OTPVerification.purpose == purpose,
@@ -47,7 +60,7 @@ def create_otp(db: Session, identifier: str, purpose: str) -> str:
     ).delete(synchronize_session=False)
     db.commit()
 
-    otp = "".join(secrets.choice("0123456789") for _ in range(6))
+    otp = "".join(secrets.choice("0123456789") for _ in range(OTP_DIGITS))
     salt = secrets.token_hex(16)
     digest = _hash_otp(otp, salt)
 
@@ -72,7 +85,13 @@ def verify_otp(
     otp: str,
     purpose: str,
 ) -> bool:
+    """
+    Verify an OTP against the newest unused row for (identifier, purpose).
 
+    Returns False when the row is missing, expired, over the attempt cap,
+    has a malformed stored hash, or the supplied OTP does not match. On
+    success the row is marked used.
+    """
     row = (
         db.query(OTPVerification)
         .filter(

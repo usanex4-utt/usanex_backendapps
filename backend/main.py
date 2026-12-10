@@ -1,10 +1,18 @@
-# =========================================================
-# USANEX — FASTAPI APPLICATION ENTRY POINT
-# =========================================================
-from .services.media_result_consumer import consume_media_results
+"""
+USANEX — FastAPI application entry point.
 
-import asyncio
-import httpx
+The lifespan defers to `core.lifecycle.startup` / `shutdown`. This file
+should stay a thin wiring layer: app config, middleware, routers, and
+the tiny root + health endpoints.
+
+Side-effect imports of `models`, `couple_models`, `rag_models` register
+the SQLAlchemy tables on `Base.metadata` before `create_all()` runs
+inside `core.lifecycle.startup()`. Removing them will cause `create_all`
+to see an empty schema on a fresh database.
+"""
+
+from __future__ import annotations
+
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -15,279 +23,70 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from sqlalchemy import text as _sql_text
+# Side-effect: register tables on `Base.metadata`.
+from .database import couple_models  # noqa: F401
+from .database import models  # noqa: F401
+from .database import rag_models  # noqa: F401
 
-logger = logging.getLogger(__name__)
-
-
-# =========================================================
-# CONFIGURATION
-# =========================================================
-
-from .config import settings
-
-
-# =========================================================
-# DATABASE IMPORTS
-# =========================================================
-
-from .database.database import engine, Base
-
-from .database import models          # noqa: F401
-from .database import couple_models   # noqa: F401
-from .database import rag_models      # noqa: F401
-
-from .database.migrate import run_migrations
-from .database.moment_migrate import run_moment_migrations
-
-
-# =========================================================
-# REDIS IMPORTS
-# =========================================================
-
-from .core.redis_client import (
-    init_redis,
-    close_redis,
-    ping_redis,
+from .core.lifecycle import shutdown, startup
+from .middleware import (
+    ErrorHandlerMiddleware,
+    RequestIDMiddleware,
+    TimingMiddleware,
 )
-
-
-# =========================================================
-# WEBSOCKET REDIS MANAGER
-# =========================================================
-
-from .websocket.redis_manager import redis_ws_manager
-
-
-# =========================================================
-# FIREBASE IMPORT
-# =========================================================
-
-from .firebase_init import init_firebase
-
-
-# =========================================================
-# ROUTER IMPORTS
-# =========================================================
-
 from .routes import (
-    auth,
+    admin_auth,
+    admin_dashboard,
+    admin_media_migration,
+    admin_moments,
+    admin_nexa,
     ai_assistant,
+    auth,
     chat,
     connections,
-    couple_realtime,
     couple_chat,
     couple_heart_fusion,
+    couple_realtime,
+    internal_push,
+    moment,
+    notifications,
     profile,
     reels,
     search,
     users,
-    admin_moments,
-    admin_media_migration,
-    moment,
-    admin_auth,
-    admin_dashboard,
-    admin_nexa,
-    notifications,
-    internal_push,
 )
 
+logger = logging.getLogger(__name__)
 
-# =========================================================
-# CATCH-ALL ERROR MIDDLEWARE
-# =========================================================
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-class CatchAllErrorMiddleware:
-
-    def __init__(self, app):
-        self.app = app
-
-    async def __call__(self, scope, receive, send):
-
-        if scope["type"] != "http":
-            return await self.app(scope, receive, send)
-
-        response_started = False
-
-        async def send_tracker(message):
-            nonlocal response_started
-
-            if message["type"] == "http.response.start":
-                response_started = True
-
-            await send(message)
-
-        try:
-            await self.app(scope, receive, send_tracker)
-
-        except Exception as exc:
-
-            import traceback
-
-            print("[Usanex] Unhandled error:", repr(exc))
-            traceback.print_exc()
-
-            if response_started:
-                raise
-
-            response = JSONResponse(
-                status_code=500,
-                content={
-                    "detail": "Internal server error"
-                },
-            )
-
-            await response(scope, receive, send)
+_ALLOWED_ORIGINS = [
+    "http://localhost:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:3000",
+    "http://localhost:8081",
+    "http://127.0.0.1:8081",
+    "https://uxanexapps.vercel.app",
+    "https://usanex-dashboard.vercel.app",
+    "https://usanex-backendapps.onrender.com",
+]
 
 
 # =========================================================
-# APPLICATION LIFESPAN
+# LIFESPAN
 # =========================================================
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-
-    print("[Usanex] Starting application...")
-
-    # -----------------------------------------------------
-    # 0. FIREBASE ADMIN INITIALIZATION
-    # -----------------------------------------------------
-
-    init_firebase()
-    print("[Usanex] Firebase Admin initialized")
-
-    # -----------------------------------------------------
-    # 1. ENABLE PGVECTOR EXTENSION
-    # -----------------------------------------------------
-
-    with engine.begin() as conn:
-        conn.execute(
-            _sql_text("CREATE EXTENSION IF NOT EXISTS vector")
-        )
-
-    print("[Usanex] pgvector extension ready")
-
-    # -----------------------------------------------------
-    # 2. DATABASE SETUP & MIGRATIONS
-    # -----------------------------------------------------
-
-    Base.metadata.create_all(bind=engine)
-    print("[Usanex] Database tables created successfully")
-
-    run_migrations()
-    print("[Usanex] Database migrations completed")
-
-    run_moment_migrations()
-    print("[Usanex] Moment schema ready")
-
-    # -----------------------------------------------------
-    # 3. REDIS INITIALIZATION & HEALTH CHECK
-    # -----------------------------------------------------
-
-    init_redis()
-
-    redis_ok = False
-    try:
-        redis_ok = await ping_redis()
-    except Exception as exc:
-        logger.warning("[Usanex] Redis ping raised error: %s", exc)
-
-    media_result_task = None
-
-    if redis_ok:
-        print("[Usanex] Redis Connected successfully")
-
-        try:
-            await redis_ws_manager.start()
-            print("[Usanex] WebSocket Redis Manager started")
-        except Exception as exc:
-            logger.warning(
-                "[Usanex] WebSocket Redis Manager failed to start: %s", exc
-            )
-
-        media_result_task = asyncio.create_task(
-            consume_media_results()
-        )
-        print("[Usanex] Media Result Consumer started")
-
-    else:
-        logger.warning(
-            "[Usanex] Redis is not reachable at startup; "
-            "continuing in degraded mode"
-        )
-
-    # -----------------------------------------------------
-    # 4. SELF PING BACKGROUND TASK
-    # -----------------------------------------------------
-
-    async def self_ping():
-
-        url = "https://usanex-backendapps.onrender.com/health"
-
-        async with httpx.AsyncClient(timeout=20.0) as client:
-
-            while True:
-
-                try:
-                    await asyncio.sleep(600)
-
-                    response = await client.get(url)
-                    response.raise_for_status()
-
-                    print("[Usanex] Self-ping successful")
-
-                except asyncio.CancelledError:
-                    print("[Usanex] Self-ping task cancelled")
-                    break
-
-                except Exception as e:
-                    print(f"[Usanex] Self-ping failed: {e}")
-
-    ping_task = asyncio.create_task(self_ping())
-
-    # -----------------------------------------------------
-    # APPLICATION RUNNING
-    # -----------------------------------------------------
-
+    handles = await startup(app)
     try:
         yield
-
     finally:
-        if media_result_task:
-            print("[Usanex] Stopping Media Result Consumer...")
-            media_result_task.cancel()
-
-            try:
-                await media_result_task
-            except asyncio.CancelledError:
-                pass
-
-        print("[Usanex] Stopping Self-ping task...")
-        ping_task.cancel()
-        try:
-            await ping_task
-        except asyncio.CancelledError:
-            pass
-
-        print("[Usanex] Stopping WebSocket Redis Manager...")
-        try:
-            await redis_ws_manager.stop()
-        except Exception as exc:
-            logger.warning(
-                "[Usanex] Error stopping WebSocket Redis Manager: %s", exc
-            )
-
-        try:
-            await close_redis()
-        except Exception as exc:
-            logger.warning("[Usanex] Error closing Redis: %s", exc)
-
-        print("[Usanex] Redis Disconnected")
-        print("[Usanex] Shutdown complete")
+        await shutdown(handles)
 
 
 # =========================================================
-# FASTAPI APPLICATION
+# APP
 # =========================================================
 
 app = FastAPI(
@@ -302,15 +101,14 @@ app = FastAPI(
 
 
 # =========================================================
-# REQUEST VALIDATION ERROR HANDLER
+# VALIDATION ERROR HANDLER
 # =========================================================
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(
     request: Request,
-    exc: RequestValidationError
+    exc: RequestValidationError,
 ):
-
     safe_errors = [
         {
             "loc": error.get("loc"),
@@ -320,74 +118,58 @@ async def validation_exception_handler(
         for error in exc.errors()
     ]
 
-    print(
-        f"[REQUEST VALIDATION ERROR] "
-        f"{request.method} {request.url.path}: {safe_errors}"
+    logger.warning(
+        "Request validation error: %s %s -> %s",
+        request.method,
+        request.url.path,
+        safe_errors,
     )
 
     return JSONResponse(
         status_code=422,
-        content={
-            "detail": safe_errors
-        },
+        content={"detail": safe_errors},
     )
 
 
 # =========================================================
-# STATIC FILES (MOMENTS & CHAT UPLOADS)
+# STATIC MEDIA
 # =========================================================
 
-_STATIC_DIR = Path(__file__).resolve().parent / "static"
-
 if _STATIC_DIR.exists():
-
     app.mount(
         "/static",
         StaticFiles(directory=str(_STATIC_DIR)),
         name="static",
     )
-
-    print(f"[Usanex] Static media served from {_STATIC_DIR}")
-
+    logger.info("Static media served from %s", _STATIC_DIR)
 else:
-
-    print(
-        "[Usanex] Static folder not found — "
-        "local media serving disabled"
+    logger.info(
+        "Static folder not found — local media serving disabled"
     )
 
 
 # =========================================================
 # MIDDLEWARE
-# Order matters: adding CORSMiddleware after CatchAllErrorMiddleware
-# ensures CORS headers are present even on unhandled 500 errors.
+# Order (last added = outermost):
+#   CORS -> RequestID -> Timing -> ErrorHandler -> app
 # =========================================================
 
-app.add_middleware(CatchAllErrorMiddleware)
+app.add_middleware(ErrorHandlerMiddleware)
+app.add_middleware(TimingMiddleware)
+app.add_middleware(RequestIDMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
-
-    allow_origins=[
-        "http://localhost:3000",
-        "http://localhost:5173",
-        "http://127.0.0.1:3000",
-        "http://localhost:8081",
-        "http://127.0.0.1:8081",
-
-        "https://uxanexapps.vercel.app",
-        "https://usanex-dashboard.vercel.app",
-        "https://usanex-backendapps.onrender.com",
-    ],
-
+    allow_origins=_ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID", "X-Response-Time"],
 )
 
 
 # =========================================================
-# ROUTER REGISTRATION
+# ROUTERS
 # =========================================================
 
 app.include_router(auth.router)
@@ -412,12 +194,11 @@ app.include_router(internal_push.router)
 
 
 # =========================================================
-# ROOT ENDPOINT
+# ROOT + HEALTH
 # =========================================================
 
 @app.get("/", tags=["Root"])
 def root():
-
     return {
         "app": "Usanex API",
         "status": "online",
@@ -426,13 +207,6 @@ def root():
     }
 
 
-# =========================================================
-# HEALTH ENDPOINT
-# =========================================================
-
 @app.get("/health", tags=["Health"])
 async def health():
-
-    return {
-        "status": "ok"
-    }
+    return {"status": "ok"}

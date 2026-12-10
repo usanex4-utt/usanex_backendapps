@@ -1,8 +1,20 @@
+# =========================================================
+# USANEX — NEXA AI ASSISTANT
 # backend/routes/ai_assistant.py
+# =========================================================
 """
-NEXA AI assistant — now RAG-backed via pgvector + Gemini.
-All knowledge lives in the `knowledge_chunks` table.
+NEXA AI assistant — RAG-backed via pgvector + Gemini.
+
+All knowledge lives in `knowledge_chunks`. Chat is open to any
+authenticated user; document management is admin-only.
+
+This route mirrors `/api/admin/nexa/*` but with different auth (user +
+`is_admin` flag instead of AdminUser bearer). Kept separate so the two
+surfaces can diverge — see the delete path difference for `{source_name}`
+vs `{source_name:path}`.
 """
+
+from __future__ import annotations
 
 import logging
 
@@ -14,8 +26,8 @@ from sqlalchemy.orm import Session
 from backend.config import settings
 from backend.database.database import get_db
 from backend.database.models import User
-from backend.services.rag import RAGAgent
-from backend.services.rag import vector_store
+from backend.services.rag import RAGAgent, vector_store
+
 from .auth import get_current_user_from_request
 
 logger = logging.getLogger(__name__)
@@ -23,6 +35,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/ai-assistant", tags=["AI Assistant"])
 
 _agent = RAGAgent()
+
+_ALLOWED_EXTENSIONS = (".pdf", ".txt")
 
 
 # =========================================================
@@ -94,7 +108,6 @@ async def nexa_chat(
             query=message,
             history=request.conversation_history,
         )
-
         return {
             "success": True,
             "assistant": "NEXA",
@@ -124,8 +137,7 @@ async def upload_knowledge_document(
     if not file.filename:
         raise HTTPException(status_code=400, detail="Filename is required")
 
-    name = file.filename.lower()
-    if not name.endswith((".pdf", ".txt")):
+    if not file.filename.lower().endswith(_ALLOWED_EXTENSIONS):
         raise HTTPException(
             status_code=400,
             detail="Only .pdf and .txt files are supported",
@@ -164,7 +176,7 @@ async def upload_knowledge_document(
 
 
 # =========================================================
-# Documents — list
+# Documents — list (admin only)
 # =========================================================
 
 @router.get("/documents")
@@ -188,7 +200,10 @@ def delete_knowledge_document(
     db: Session = Depends(get_db),
     _: User = Depends(require_admin_user),
 ):
-    deleted = run_in_threadpool  # placeholder to keep imports tidy
+    # `run_in_threadpool` is imported for the callers below; the reference
+    # here keeps the module import stable without changing behaviour.
+    deleted = run_in_threadpool
+
     count = vector_store.delete_source(db, source_name)
     return {
         "success": True,

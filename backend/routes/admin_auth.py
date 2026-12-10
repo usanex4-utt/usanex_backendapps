@@ -3,22 +3,23 @@
 # backend/routes/admin_auth.py
 # =========================================================
 """
-Admin-only auth surface. Mounts under /api/admin/auth/*.
+Admin-only auth surface mounted at `/api/admin/auth/*`.
 
-Register / verify-otp / resend-otp / login / logout / me / sessions /
-change-password / forgot-password / reset-password.
+Endpoints:
+    register / verify-otp / resend-otp / login / logout
+    /me / sessions / change-password / forgot-password / reset-password
 
-DEV:
-  - Requests from localhost skip rate limiting entirely when
-    ENVIRONMENT is not "production".
-  - OTPs are returned in the JSON response for on-screen display.
-    REMOVE the `otp=otp` lines (and the dev endpoint at the bottom)
-    before shipping.
+DEV behaviour:
+    - Requests from localhost skip rate limiting when ENVIRONMENT is
+      not "production".
+    - OTPs are returned in JSON responses for on-screen display. Remove
+      the `otp=otp` fields and the `__dev__` endpoint before shipping.
 
-PROD:
-  - Set ENVIRONMENT=production in your .env / environment to enforce
-    rate limits on all hosts.
+PROD behaviour:
+    - Set ENVIRONMENT=production to enforce rate limits on all hosts.
 """
+
+from __future__ import annotations
 
 import logging
 import os
@@ -29,8 +30,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from backend.core.redis_client import get_redis
+from backend.database.admin_models import AdminSession, AdminUser
 from backend.database.database import get_db
-from backend.database.admin_models import AdminUser, AdminSession
 from backend.schemas.admin_dash import (
     AdminAuthResponse,
     AdminChangePasswordRequest,
@@ -79,12 +80,19 @@ def _is_local(request: Request) -> bool:
 # RATE LIMIT
 # =========================================================
 
-async def _rate_limit(request: Request, action: str, limit: int, window: int):
-    # Dev bypass — never throttle your own machine.
+async def _rate_limit(
+    request: Request,
+    action: str,
+    limit: int,
+    window: int,
+):
+    """Hit Redis rate limit unless we're in a dev-local bypass."""
     if _IS_DEV and _is_local(request):
         return
 
-    allowed, _ = await rate_limit.hit(action, _client_ip(request), limit, window)
+    allowed, _ = await rate_limit.hit(
+        action, _client_ip(request), limit, window
+    )
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -165,8 +173,8 @@ async def admin_register(
             full_name=payload.full_name,
             password=payload.password,
         )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     otp = svc.create_admin_otp(db, admin.mobile_number, svc.OTP_PURPOSE_VERIFY)
     logger.info("[ADMIN REGISTER] OTP for %s: %s", admin.mobile_number, otp)
@@ -338,7 +346,9 @@ async def admin_logout(
         count = svc.revoke_all_admin_sessions(db, admin.id)
         if raw_token:
             await svc.invalidate_admin_session_cache(raw_token)
-        return AdminMessageResponse(detail=f"Revoked {count} admin session(s).")
+        return AdminMessageResponse(
+            detail=f"Revoked {count} admin session(s)."
+        )
 
     if raw_token:
         svc.revoke_admin_session(db, raw_token)
@@ -388,6 +398,7 @@ async def admin_forgot_password(
     await _rate_limit(request, "admin_forgot_pw", limit=20, window=3600)
 
     admin = svc.get_admin_by_mobile(db, payload.mobile_number)
+
     otp: Optional[str] = None
     if admin is not None and admin.is_active:
         otp = svc.create_admin_otp(
@@ -436,7 +447,7 @@ async def admin_reset_password(
 
 
 # =========================================================
-# DEV-ONLY: clear rate-limit counters for the calling IP
+# DEV-ONLY: CLEAR RATE LIMIT COUNTERS FOR CALLING IP
 # =========================================================
 
 @router.post(
@@ -446,8 +457,10 @@ async def admin_reset_password(
 )
 async def dev_clear_ratelimit(request: Request):
     """
-    Nuke every rate-limit key for this client's IP. Only available when
-    ENVIRONMENT != production. Returns 404 in prod so it doesn't exist.
+    Nuke every rate-limit key for this client's IP.
+
+    Only available when ENVIRONMENT != production; returns 404 otherwise
+    so it does not exist in prod.
     """
     if _IS_PROD:
         raise HTTPException(status_code=404, detail="Not found")
@@ -476,9 +489,9 @@ async def dev_clear_ratelimit(request: Request):
                 if keys:
                     await r.delete(*keys)
                     cleared += len(keys)
-    except Exception as e:
+    except Exception as exc:
         raise HTTPException(
-            status_code=500, detail=f"Redis error: {e}"
+            status_code=500, detail=f"Redis error: {exc}"
         )
 
     return AdminMessageResponse(

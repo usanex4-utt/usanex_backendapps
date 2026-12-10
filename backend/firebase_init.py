@@ -1,6 +1,22 @@
-# backend/firebase_init.py
-import os
+"""
+Firebase Admin SDK bootstrap.
+
+Looks for a service account JSON in three places, in order:
+
+    1. GOOGLE_APPLICATION_CREDENTIALS env var (path to JSON)
+    2. backend/firebase-service-account.json
+    3. <repo-root>/firebase-service-account.json
+
+If none exists, or if initialisation fails, this function logs and
+returns False — the app continues without push notifications. Every
+caller already treats push as best-effort, so this is the intended
+degraded mode.
+"""
+
+from __future__ import annotations
+
 import logging
+import os
 from pathlib import Path
 
 import firebase_admin
@@ -8,44 +24,37 @@ from firebase_admin import credentials
 
 logger = logging.getLogger(__name__)
 
+SERVICE_ACCOUNT_FILENAME = "firebase-service-account.json"
 
-def init_firebase():
+
+def init_firebase() -> bool:
     """
-    Firebase Admin SDK initialize karta hai (idempotent).
+    Initialise Firebase Admin (idempotent).
 
-    Credentials 3 jagah se dhoondhta hai:
-      1. GOOGLE_APPLICATION_CREDENTIALS env var (path to JSON)
-      2. backend/firebase-service-account.json
-      3. project-root/firebase-service-account.json
-
-    Agar nahi mile to WARN karta hai aur return karta hai — app crash nahi hoti.
-    Push notifications skip ho jaate hain, baaki app normal chalti rehti hai.
+    Returns:
+        True  — Firebase is ready (or was already initialised).
+        False — no credentials found, or initialisation failed.
     """
     if firebase_admin._apps:
         logger.info("[firebase] Already initialized")
         return True
 
-    # ── Candidate paths ─────────────────────────────────
-    candidates = []
+    candidates: list[Path] = []
 
-    # 1. Env var
     env_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
     if env_path:
         candidates.append(Path(env_path))
 
-    # 2. backend/firebase-service-account.json
     backend_dir = Path(__file__).resolve().parent
-    candidates.append(backend_dir / "firebase-service-account.json")
+    candidates.append(backend_dir / SERVICE_ACCOUNT_FILENAME)
 
-    # 3. project-root/firebase-service-account.json
     project_root = backend_dir.parent
-    candidates.append(project_root / "firebase-service-account.json")
+    candidates.append(project_root / SERVICE_ACCOUNT_FILENAME)
 
-    # ── Find first valid file ──────────────────────────
-    cred_path = None
-    for c in candidates:
-        if c.exists() and c.is_file():
-            cred_path = c
+    cred_path: Path | None = None
+    for candidate in candidates:
+        if candidate.exists() and candidate.is_file():
+            cred_path = candidate
             break
 
     if cred_path is None:
@@ -55,17 +64,19 @@ def init_firebase():
             + "\n[firebase] Push notifications DISABLED. "
             "Download the JSON from Firebase Console → Project Settings → "
             "Service Accounts → Generate new private key, and place it at "
-            "backend/firebase-service-account.json"
+            f"backend/{SERVICE_ACCOUNT_FILENAME}"
         )
         return False
 
-    # ── Try to initialize ──────────────────────────────
     try:
         cred = credentials.Certificate(str(cred_path))
         firebase_admin.initialize_app(cred)
-        logger.info(f"[firebase] Initialized with {cred_path}")
+        logger.info("[firebase] Initialized with %s", cred_path)
         return True
-    except Exception as e:
-        logger.error(f"[firebase] Init failed with {cred_path}: {e!r}")
+
+    except Exception as exc:
+        logger.error(
+            "[firebase] Init failed with %s: %r", cred_path, exc
+        )
         logger.error("[firebase] Push notifications DISABLED")
         return False
