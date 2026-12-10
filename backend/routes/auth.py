@@ -17,6 +17,7 @@ identifier is normally the mobile / username in the request.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -138,7 +139,15 @@ async def get_valid_session(
 
     # Fast path: Redis already validates the cached expiry timestamp.
     # The user row is still loaded from PostgreSQL by the caller.
-    cached_user_id = await session_service.get_session_user(session_token)
+    try:
+        cached_user_id = await asyncio.wait_for(
+            session_service.get_session_user(session_token),
+            timeout=1.5,
+        )
+    except asyncio.TimeoutError:
+        # A slow Redis cache must not hold up every authenticated API call.
+        cached_user_id = None
+
     if cached_user_id is not None:
         return {"user_id": cached_user_id, "is_active": True}
 
