@@ -746,8 +746,14 @@ async def get_connection_notifications(
 ):
     current_user = await get_authenticated_user(request, db)
 
+    # Fetch notifications, sender details, and related request in one query.
     rows = (
-        db.query(ConnectionNotification)
+        db.query(ConnectionNotification, User, ConnectionRequest)
+        .join(User, User.id == ConnectionNotification.sender_id)
+        .outerjoin(
+            ConnectionRequest,
+            ConnectionRequest.id == ConnectionNotification.connection_request_id,
+        )
         .filter(ConnectionNotification.receiver_id == current_user.id)
         .order_by(ConnectionNotification.id.desc())
         .limit(NOTIFICATIONS_PAGE_LIMIT)
@@ -755,19 +761,7 @@ async def get_connection_notifications(
     )
 
     result = []
-    for row in rows:
-        sender = db.query(User).filter(User.id == row.sender_id).first()
-        if sender is None:
-            continue
-
-        request_row = None
-        if row.connection_request_id is not None:
-            request_row = (
-                db.query(ConnectionRequest)
-                .filter(ConnectionRequest.id == row.connection_request_id)
-                .first()
-            )
-
+    for row, sender, request_row in rows:
         if row.notification_type == "connection_request":
             message = f"Request sent by @{sender.username} ({sender.user_id})"
         elif row.notification_type == "connection_accepted":
@@ -779,6 +773,9 @@ async def get_connection_notifications(
         else:
             message = "You have a new notification."
 
+        related_request_id = (
+            request_row.id if request_row else row.connection_request_id
+        )
         result.append({
             "id": row.id,
             "notification_id": row.id,
@@ -790,16 +787,10 @@ async def get_connection_notifications(
             "sender_name": sender.name,
             "sender_profile_picture": sender.profile_photo,
             "message": message,
-            "connection_request_id": (
-                request_row.id if request_row else row.connection_request_id
-            ),
-            "request_id": (
-                request_row.id if request_row else row.connection_request_id
-            ),
+            "connection_request_id": related_request_id,
+            "request_id": related_request_id,
             "is_read": bool(row.is_read),
-            "created_at": (
-                row.created_at.isoformat() if row.created_at else None
-            ),
+            "created_at": row.created_at.isoformat() if row.created_at else None,
         })
 
     return {"success": True, "notifications": result}
