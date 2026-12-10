@@ -22,6 +22,7 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
@@ -293,37 +294,42 @@ async def get_follow_status(
 ):
     current_user = await get_authenticated_user(request, db)
 
-    # Resolve the target and follow state in one database round-trip.
-    follow_row = (
-        db.query(User.id, UserFollow.id)
-        .outerjoin(
-            UserFollow,
-            (UserFollow.follower_id == current_user.id)
-            & (UserFollow.following_id == User.id),
+    def _read_follow_status():
+        # Resolve target and follow state in one database round-trip.
+        follow_row = (
+            db.query(User.id, UserFollow.id)
+            .outerjoin(
+                UserFollow,
+                (UserFollow.follower_id == current_user.id)
+                & (UserFollow.following_id == User.id),
+            )
+            .filter(User.user_id == user_id.strip())
+            .first()
         )
-        .filter(User.user_id == user_id.strip())
-        .first()
-    )
-    if follow_row is None:
-        raise HTTPException(status_code=404, detail="User not found")
+        if follow_row is None:
+            return None
 
-    target_user_id, follow_id = follow_row
+        target_user_id, follow_id = follow_row
+        if target_user_id == current_user.id:
+            return {
+                "success": True,
+                "is_following": False,
+                "is_self": True,
+                "status": "not_following",
+            }
 
-    if target_user_id == current_user.id:
+        following = follow_id is not None
         return {
             "success": True,
-            "is_following": False,
-            "is_self": True,
-            "status": "not_following",
+            "is_following": following,
+            "is_self": False,
+            "status": "following" if following else "not_following",
         }
 
-    following = follow_id is not None
-    return {
-        "success": True,
-        "is_following": following,
-        "is_self": False,
-        "status": "following" if following else "not_following",
-    }
+    result = await run_in_threadpool(_read_follow_status)
+    if result is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return result
 
 
 @router.get("/follow-counts/{user_id}")
@@ -708,34 +714,36 @@ async def get_connection_requests(
 ):
     current_user = await get_authenticated_user(request, db)
 
-    # Fetch pending requests and sender profiles in one query (avoid N+1 queries).
-    rows = (
-        db.query(ConnectionRequest, User)
-        .join(User, User.id == ConnectionRequest.sender_id)
-        .filter(
-            ConnectionRequest.receiver_id == current_user.id,
-            ConnectionRequest.status == "pending",
+    def _read_requests():
+        # Fetch pending requests and sender profiles in one query (avoid N+1 queries).
+        rows = (
+            db.query(ConnectionRequest, User)
+            .join(User, User.id == ConnectionRequest.sender_id)
+            .filter(
+                ConnectionRequest.receiver_id == current_user.id,
+                ConnectionRequest.status == "pending",
+            )
+            .order_by(ConnectionRequest.id.desc())
+            .all()
         )
-        .order_by(ConnectionRequest.id.desc())
-        .all()
-    )
 
-    result = []
-    for row, sender in rows:
-        result.append({
-            "id": row.id,
-            "request_id": row.id,
-            "sender_id": sender.id,
-            "sender_user_id": sender.user_id,
-            "sender_username": sender.username,
-            "sender_name": sender.name,
-            "sender_profile_photo": sender.profile_photo,
-            "receiver_user_id": current_user.user_id,
-            "status": row.status,
-            "created_at": row.created_at.isoformat() if row.created_at else None,
-        })
+        result = []
+        for row, sender in rows:
+            result.append({
+                "id": row.id,
+                "request_id": row.id,
+                "sender_id": sender.id,
+                "sender_user_id": sender.user_id,
+                "sender_username": sender.username,
+                "sender_name": sender.name,
+                "sender_profile_photo": sender.profile_photo,
+                "receiver_user_id": current_user.user_id,
+                "status": row.status,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            })
+        return {"success": True, "requests": result}
 
-    return {"success": True, "requests": result}
+    return await run_in_threadpool(_read_requests)
 
 
 @router.get("/notifications")
@@ -745,54 +753,57 @@ async def get_connection_notifications(
 ):
     current_user = await get_authenticated_user(request, db)
 
-    # Fetch notifications, sender details, and related request in one query.
-    rows = (
-        db.query(ConnectionNotification, User, ConnectionRequest)
-        .join(User, User.id == ConnectionNotification.sender_id)
-        .outerjoin(
-            ConnectionRequest,
-            ConnectionRequest.id == ConnectionNotification.connection_request_id,
+    def _read_notifications():
+        # Fetch notifications, sender details, and related request in one query.
+        rows = (
+            db.query(ConnectionNotification, User, ConnectionRequest)
+            .join(User, User.id == ConnectionNotification.sender_id)
+            .outerjoin(
+                ConnectionRequest,
+                ConnectionRequest.id == ConnectionNotification.connection_request_id,
+            )
+            .filter(ConnectionNotification.receiver_id == current_user.id)
+            .order_by(ConnectionNotification.id.desc())
+            .limit(NOTIFICATIONS_PAGE_LIMIT)
+            .all()
         )
-        .filter(ConnectionNotification.receiver_id == current_user.id)
-        .order_by(ConnectionNotification.id.desc())
-        .limit(NOTIFICATIONS_PAGE_LIMIT)
-        .all()
-    )
 
-    result = []
-    for row, sender, request_row in rows:
-        if row.notification_type == "connection_request":
-            message = f"Request sent by @{sender.username} ({sender.user_id})"
-        elif row.notification_type == "connection_accepted":
-            message = f"@{sender.username} accepted your connection request."
-        elif row.notification_type == "connection_rejected":
-            message = f"@{sender.username} rejected your connection request."
-        elif row.notification_type == "follow":
-            message = f"@{sender.username} started following you."
-        else:
-            message = "You have a new notification."
+        result = []
+        for row, sender, request_row in rows:
+            if row.notification_type == "connection_request":
+                message = f"Request sent by @{sender.username} ({sender.user_id})"
+            elif row.notification_type == "connection_accepted":
+                message = f"@{sender.username} accepted your connection request."
+            elif row.notification_type == "connection_rejected":
+                message = f"@{sender.username} rejected your connection request."
+            elif row.notification_type == "follow":
+                message = f"@{sender.username} started following you."
+            else:
+                message = "You have a new notification."
 
-        related_request_id = (
-            request_row.id if request_row else row.connection_request_id
-        )
-        result.append({
-            "id": row.id,
-            "notification_id": row.id,
-            "type": row.notification_type,
-            "notification_type": row.notification_type,
-            "sender_id": sender.id,
-            "sender_user_id": sender.user_id,
-            "sender_username": sender.username,
-            "sender_name": sender.name,
-            "sender_profile_picture": sender.profile_photo,
-            "message": message,
-            "connection_request_id": related_request_id,
-            "request_id": related_request_id,
-            "is_read": bool(row.is_read),
-            "created_at": row.created_at.isoformat() if row.created_at else None,
-        })
+            related_request_id = (
+                request_row.id if request_row else row.connection_request_id
+            )
+            result.append({
+                "id": row.id,
+                "notification_id": row.id,
+                "type": row.notification_type,
+                "notification_type": row.notification_type,
+                "sender_id": sender.id,
+                "sender_user_id": sender.user_id,
+                "sender_username": sender.username,
+                "sender_name": sender.name,
+                "sender_profile_picture": sender.profile_photo,
+                "message": message,
+                "connection_request_id": related_request_id,
+                "request_id": related_request_id,
+                "is_read": bool(row.is_read),
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            })
 
-    return {"success": True, "notifications": result}
+        return {"success": True, "notifications": result}
+
+    return await run_in_threadpool(_read_notifications)
 
 
 @router.get("/all")
@@ -939,152 +950,127 @@ async def get_connections(
 ):
     current_user = await get_authenticated_user(request, db)
 
-    # Fetch all connected relationships in one query
-    rows = (
-        db.query(UserConnection)
-        .filter(
-            UserConnection.status == "connected",
-            or_(
-                UserConnection.user_one_id == current_user.id,
-                UserConnection.user_two_id == current_user.id,
-            ),
-        )
-        .order_by(UserConnection.id.desc())
-        .all()
-    )
-
-    # Collect connected user IDs, preserving existing order
-    connection_entries = []
-    seen = set()
-
-    for row in rows:
-        other_id = (
-            row.user_two_id
-            if row.user_one_id == current_user.id
-            else row.user_one_id
+    def _read_connections():
+        # Keep the existing query and response contract, but run all sync ORM work
+        # away from the event loop as one sequential unit.
+        rows = (
+            db.query(UserConnection)
+            .filter(
+                UserConnection.status == "connected",
+                or_(
+                    UserConnection.user_one_id == current_user.id,
+                    UserConnection.user_two_id == current_user.id,
+                ),
+            )
+            .order_by(UserConnection.id.desc())
+            .all()
         )
 
-        if other_id not in seen:
-            seen.add(other_id)
-            connection_entries.append((other_id, row.created_at))
+        connection_entries = []
+        seen = set()
+        for row in rows:
+            other_id = (
+                row.user_two_id
+                if row.user_one_id == current_user.id
+                else row.user_one_id
+            )
+            if other_id not in seen:
+                seen.add(other_id)
+                connection_entries.append((other_id, row.created_at))
 
-    other_ids = [item[0] for item in connection_entries]
+        other_ids = [item[0] for item in connection_entries]
+        if not other_ids:
+            return {"success": True, "users": [], "connections": []}
 
-    if not other_ids:
-        return {"success": True, "users": [], "connections": []}
+        user_rows = db.query(User).filter(User.id.in_(other_ids)).all()
+        user_map = {user.id: user for user in user_rows}
 
-    # Fetch all connected users in one query
-    user_rows = (
-        db.query(User)
-        .filter(User.id.in_(other_ids))
-        .all()
-    )
-    user_map = {user.id: user for user in user_rows}
-
-    # Fetch all personal categories in one query
-    category_rows = (
-        db.query(UserConnectionCategory)
-        .filter(
-            UserConnectionCategory.user_id == current_user.id,
-            UserConnectionCategory.connected_user_id.in_(other_ids),
+        category_rows = (
+            db.query(UserConnectionCategory)
+            .filter(
+                UserConnectionCategory.user_id == current_user.id,
+                UserConnectionCategory.connected_user_id.in_(other_ids),
+            )
+            .all()
         )
-        .all()
-    )
+        category_map = {
+            item.connected_user_id: item.category for item in category_rows
+        }
 
-    category_map = {
-        item.connected_user_id: item.category
-        for item in category_rows
-    }
-
-    # Fetch latest message times for connected users
-    other_user_id = case(
-        (ChatMessage.sender_id == current_user.id, ChatMessage.receiver_id),
-        else_=ChatMessage.sender_id,
-    )
-
-    message_times = (
-        db.query(
-            other_user_id.label("other_id"),
-            func.max(ChatMessage.created_at).label("last_message_at"),
+        other_user_id = case(
+            (ChatMessage.sender_id == current_user.id, ChatMessage.receiver_id),
+            else_=ChatMessage.sender_id,
         )
-        .filter(
-            or_(
-                ChatMessage.sender_id == current_user.id,
+        message_times = (
+            db.query(
+                other_user_id.label("other_id"),
+                func.max(ChatMessage.created_at).label("last_message_at"),
+            )
+            .filter(
+                or_(
+                    ChatMessage.sender_id == current_user.id,
+                    ChatMessage.receiver_id == current_user.id,
+                ),
+                other_user_id.in_(other_ids),
+            )
+            .group_by(other_user_id)
+            .all()
+        )
+        last_message_map = {
+            item.other_id: item.last_message_at for item in message_times
+        }
+
+        unread_rows = (
+            db.query(
+                ChatMessage.sender_id.label("other_id"),
+                func.count(ChatMessage.id).label("unread_count"),
+            )
+            .filter(
                 ChatMessage.receiver_id == current_user.id,
-            ),
-            other_user_id.in_(other_ids),
+                ChatMessage.sender_id.in_(other_ids),
+                ChatMessage.is_read == 0,
+                ChatMessage.is_deleted == 0,
+            )
+            .group_by(ChatMessage.sender_id)
+            .all()
         )
-        .group_by(other_user_id)
-        .all()
-    )
+        unread_count_map = {
+            item.other_id: item.unread_count for item in unread_rows
+        }
 
-    last_message_map = {
-        item.other_id: item.last_message_at
-        for item in message_times
-    }
+        users = []
+        for other_id, connection_created_at in connection_entries:
+            user = user_map.get(other_id)
+            if user is None:
+                continue
 
-    # Fetch unread counts only for connected users
-    unread_rows = (
-        db.query(
-            ChatMessage.sender_id.label("other_id"),
-            func.count(ChatMessage.id).label("unread_count"),
-        )
-        .filter(
-            ChatMessage.receiver_id == current_user.id,
-            ChatMessage.sender_id.in_(other_ids),
-            ChatMessage.is_read == 0,
-            ChatMessage.is_deleted == 0,
-        )
-        .group_by(ChatMessage.sender_id)
-        .all()
-    )
+            category = category_map.get(other_id)
+            last_message_at = last_message_map.get(other_id)
+            users.append({
+                "id": user.id,
+                "user_id": user.user_id,
+                "username": user.username,
+                "name": user.name,
+                "profile_photo": user.profile_photo,
+                "category": category,
+                "connection_category": category,
+                "connection_type": category,
+                "connection_status": "connected",
+                "is_connected": True,
+                "unread_count": unread_count_map.get(other_id, 0),
+                "last_message_at": (
+                    last_message_at.isoformat() if last_message_at else None
+                ),
+                "connection_created_at": (
+                    connection_created_at.isoformat()
+                    if connection_created_at else None
+                ),
+            })
 
-    unread_count_map = {
-        item.other_id: item.unread_count
-        for item in unread_rows
-    }
+        return {"success": True, "users": users, "connections": users}
 
-    # Build final connections response
-    users = []
+    return await run_in_threadpool(_read_connections)
 
-    for other_id, connection_created_at in connection_entries:
-        user = user_map.get(other_id)
-
-        if user is None:
-            continue
-
-        category = category_map.get(other_id)
-        last_message_at = last_message_map.get(other_id)
-
-        users.append({
-            "id": user.id,
-            "user_id": user.user_id,
-            "username": user.username,
-            "name": user.name,
-            "profile_photo": user.profile_photo,
-            "category": category,
-            "connection_category": category,
-            "connection_type": category,
-            "connection_status": "connected",
-            "is_connected": True,
-            "unread_count": unread_count_map.get(other_id, 0),
-            "last_message_at": (
-                last_message_at.isoformat()
-                if last_message_at else None
-            ),
-            "connection_created_at": (
-                connection_created_at.isoformat()
-                if connection_created_at else None
-            ),
-        })
-
-    return {
-        "success": True,
-        "users": users,
-        "connections": users,
-    }
-
-        
 
 @router.post("/request/cancel")
 async def cancel_connection_request(
