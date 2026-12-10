@@ -929,7 +929,7 @@ async def remove_personal_category(
 # ============================================================
 # HOME CONNECTIONS
 # ============================================================
-
+@router.get("")
 @router.get("/")
 async def get_connections(
     request: Request,
