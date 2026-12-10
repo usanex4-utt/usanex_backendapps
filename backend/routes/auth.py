@@ -18,6 +18,8 @@ identifier is normally the mobile / username in the request.
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -38,6 +40,7 @@ from ..services.otp_service import create_otp, verify_otp  # noqa: F401
 from ..services.redis import otp_service, rate_limit, session_service
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
+logger = logging.getLogger("usanex.auth")
 
 
 # =========================================================
@@ -139,6 +142,7 @@ async def get_valid_session(
 
     # Fast path: Redis already validates the cached expiry timestamp.
     # The user row is still loaded from PostgreSQL by the caller.
+    redis_started = time.perf_counter()
     try:
         cached_user_id = await asyncio.wait_for(
             session_service.get_session_user(session_token),
@@ -147,16 +151,24 @@ async def get_valid_session(
     except asyncio.TimeoutError:
         # A slow Redis cache must not hold up every authenticated API call.
         cached_user_id = None
+    finally:
+        redis_elapsed_ms = (time.perf_counter() - redis_started) * 1000
+        if redis_elapsed_ms >= 250:
+            logger.warning("AUTH_TIMING redis_session_lookup %.1fms", redis_elapsed_ms)
 
     if cached_user_id is not None:
         return {"user_id": cached_user_id, "is_active": True}
 
     # Cache miss / Redis outage: validate against the database.
+    db_started = time.perf_counter()
     session = (
         db.query(UserSession)
         .filter(UserSession.session_token == session_token)
         .first()
     )
+    db_elapsed_ms = (time.perf_counter() - db_started) * 1000
+    if db_elapsed_ms >= 250:
+        logger.warning("AUTH_TIMING db_session_lookup %.1fms", db_elapsed_ms)
 
     if session is None:
         db.rollback()
@@ -213,7 +225,11 @@ async def get_current_user_from_request(
     else:
         user_id = session.user_id
 
+    user_lookup_started = time.perf_counter()
     user = db.query(User).filter(User.id == user_id).first()
+    user_lookup_elapsed_ms = (time.perf_counter() - user_lookup_started) * 1000
+    if user_lookup_elapsed_ms >= 250:
+        logger.warning("AUTH_TIMING user_lookup %.1fms", user_lookup_elapsed_ms)
 
     if user is not None and not getattr(user, "is_active", True):
         raise HTTPException(
