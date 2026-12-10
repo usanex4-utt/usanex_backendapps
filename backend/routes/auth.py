@@ -68,6 +68,23 @@ RATE_LIMIT_OTP_LOGIN_VERIFY = 10
 RATE_LIMIT_FORGOT = 5
 RATE_LIMIT_PASSWORD_RESET = 10
 
+# Timing-log thresholds (ms). Anything below logs at DEBUG.
+#
+# Notes on the thresholds (cold-start tuned):
+#   - REDIS_SESSION_LOOKUP: warm Redis is <10ms. But first-ever lookup
+#     after boot pays connection setup (300-500ms). Warn only past
+#     600ms so boot noise doesn't drown the logs.
+#   - DB_USER_LOOKUP: warm indexed PK lookup is <50ms. First request
+#     after a fresh pool / cold serverless DB often costs 500-900ms.
+#     Warn only past 1000ms.
+#   - AUTH_TOTAL: sum of the above plus overhead. Set to 1200ms so a
+#     cold-start request does not trigger a warning, but a genuinely
+#     slow auth path still does.
+REDIS_SESSION_LOOKUP_WARN_MS = 600.0
+DB_SESSION_LOOKUP_WARN_MS = 500.0
+DB_USER_LOOKUP_WARN_MS = 1000.0
+AUTH_TOTAL_WARN_MS = 1200.0
+
 
 # =========================================================
 # HELPERS
@@ -76,6 +93,26 @@ RATE_LIMIT_PASSWORD_RESET = 10
 def utc_now() -> datetime:
     """Naive UTC — matches how the models store datetimes."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _log_timing(
+    label: str,
+    value_ms: float,
+    threshold_ms: float,
+    *,
+    extra: str = "",
+) -> None:
+    """
+    Log a timing measurement.
+
+    WARNING when `value_ms >= threshold_ms`, DEBUG otherwise. This keeps
+    the log readable while still flagging slow paths.
+    """
+    message = f"{label} {value_ms:.1f}ms{(' ' + extra) if extra else ''}"
+    if value_ms >= threshold_ms:
+        logger.warning(message)
+    else:
+        logger.debug(message)
 
 
 def create_user_session(db: Session, user_id: int) -> tuple[str, datetime]:
@@ -183,8 +220,11 @@ async def get_valid_session(
         cached_user_id = None
     finally:
         redis_elapsed_ms = (time.perf_counter() - redis_started) * 1000
-        if redis_elapsed_ms >= 250:
-            logger.warning("REDIS_SESSION_LOOKUP %.1fms", redis_elapsed_ms)
+        _log_timing(
+            "REDIS_SESSION_LOOKUP",
+            redis_elapsed_ms,
+            REDIS_SESSION_LOOKUP_WARN_MS,
+        )
 
     if cached_user_id is not None:
         return {"user_id": cached_user_id, "is_active": True}
@@ -195,8 +235,11 @@ async def get_valid_session(
         _lookup_session_in_db, db, session_token
     )
     db_elapsed_ms = (time.perf_counter() - db_started) * 1000
-    if db_elapsed_ms >= 250:
-        logger.warning("AUTH_TIMING db_session_lookup %.1fms", db_elapsed_ms)
+    _log_timing(
+        "AUTH_TIMING db_session_lookup",
+        db_elapsed_ms,
+        DB_SESSION_LOOKUP_WARN_MS,
+    )
 
     if user_id is None:
         await session_service.delete_session(session_token)
@@ -231,7 +274,12 @@ async def get_current_user_from_request(
     session = await get_valid_session(db=db, session_token=session_token)
     if session is None:
         auth_total_ms = (time.perf_counter() - auth_total_started) * 1000
-        logger.warning("AUTH_TOTAL %.1fms result=unauthenticated", auth_total_ms)
+        _log_timing(
+            "AUTH_TOTAL",
+            auth_total_ms,
+            AUTH_TOTAL_WARN_MS,
+            extra="result=unauthenticated",
+        )
         return None
 
     if isinstance(session, dict):
@@ -244,8 +292,11 @@ async def get_current_user_from_request(
         lambda: db.query(User).filter(User.id == user_id).first()
     )
     user_lookup_elapsed_ms = (time.perf_counter() - user_lookup_started) * 1000
-    if user_lookup_elapsed_ms >= 250:
-        logger.warning("DB_USER_LOOKUP %.1fms", user_lookup_elapsed_ms)
+    _log_timing(
+        "DB_USER_LOOKUP",
+        user_lookup_elapsed_ms,
+        DB_USER_LOOKUP_WARN_MS,
+    )
 
     if user is not None and not getattr(user, "is_active", True):
         raise HTTPException(
@@ -254,7 +305,12 @@ async def get_current_user_from_request(
         )
 
     auth_total_ms = (time.perf_counter() - auth_total_started) * 1000
-    logger.warning("AUTH_TOTAL %.1fms result=%s", auth_total_ms, "ok" if user is not None else "missing_user")
+    _log_timing(
+        "AUTH_TOTAL",
+        auth_total_ms,
+        AUTH_TOTAL_WARN_MS,
+        extra=f"result={'ok' if user is not None else 'missing_user'}",
+    )
     return user
 
 

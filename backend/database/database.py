@@ -1,4 +1,3 @@
-
 import logging
 import os
 import time
@@ -9,7 +8,13 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 logger = logging.getLogger("usanex.db")
-SLOW_QUERY_THRESHOLD_MS = 250
+
+# Slow-query / connection-lease warning threshold.
+#
+# Cold-start tuning: the first few DB queries after boot (fresh pool,
+# serverless DB waking up) can take 250-600ms even for indexed PK
+# lookups. Warn only past 1000ms so boot noise doesn't drown the logs.
+SLOW_QUERY_THRESHOLD_MS = 1000
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
@@ -33,12 +38,12 @@ engine = create_engine(
     pool_recycle=300,
     # Keep enough connections for concurrent API requests without
     # exhausting the hosted Postgres connection budget.
-    pool_size=5,
-    max_overflow=5,
+    pool_size=10,
+    max_overflow=10,
     pool_timeout=15,
     pool_use_lifo=True,
     connect_args={
-        "connect_timeout": 5,
+        "connect_timeout": 10,
         "application_name": "usanex-backend",
     },
 )

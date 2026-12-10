@@ -1,7 +1,10 @@
 name: Normal Moment Cleanup
 
 on:
-  workflow_dispatch:
+  schedule:
+    # Daily 3 AM UTC (India 8:30 AM IST)
+    - cron: '0 3 * * *'
+  workflow_dispatch: # Manual trigger ke liye
 
 jobs:
   cleanup:
@@ -17,6 +20,8 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
+        # ⚠️ Agar requirements.txt backend/ folder me hai to:
+        #    pip install -r backend/requirements.txt
         run: pip install -r requirements.txt
 
       - name: Run Normal Moment cleanup
@@ -24,5 +29,6 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          PYTHONPATH: ${{ github.workspace }}
         run: |
           python -c "from backend.services.moment_cleanup import cleanup_expired_normal_moments; print(cleanup_expired_normal_moments(dry_run=False))"

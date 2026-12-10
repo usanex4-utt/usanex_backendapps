@@ -3,14 +3,19 @@ name: Keep Backend Awake
 
 on:
   schedule:
-    # Har 10 minute mein chalega (Render 15 min mein sota hai)
+    # Har 10 minute mein chalega (Render 15 min inactivity ke baad sota hai)
     - cron: '*/10 * * * *'
-  workflow_dispatch: # Taaki aap manually bhi chala sakein
+  workflow_dispatch: # Manual trigger ke liye
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+
     steps:
       - name: Ping Health Endpoint
-        # ⚠️ Niche apna live backend URL daalein
-        run: curl -s https://usanex-backendapps.onrender.com/health > /dev/null
+        # ⚠️ Apna live backend URL yahan daalein
+        run: |
+          curl -sS --fail --max-time 30 \
+            https://usanex-backendapps.onrender.com/health \
+            -o /dev/null \
+            -w "HTTP %{http_code} in %{time_total}s\n"
