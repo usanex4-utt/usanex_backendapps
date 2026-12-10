@@ -312,9 +312,13 @@ def serialize_user(user) -> dict:
 # ========================================================
 
 def safe_chat_media_url(media_path):
-    """Sign a stored Supabase path; return None on any failure."""
+    """Return existing signed URLs or sign a stored Supabase path."""
     if not media_path:
         return None
+
+    # Node chat history may already contain a signed Supabase URL.
+    if isinstance(media_path, str) and media_path.startswith(("https://", "http://")):
+        return media_path
 
     try:
         return get_chat_media_signed_url(media_path)
@@ -572,6 +576,38 @@ def chat_health():
         "app": "UtaNexa",
         "service": "chat",
         "status": "online",
+    }
+
+
+# ========================================================
+# UPLOAD CHAT MEDIA (used by Node Socket.IO chat)
+# ========================================================
+
+@router.post("/upload")
+async def upload_chat_attachment(
+    request: Request,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    current_user = await get_current_user(request, db)
+    storage_path, media_type = await save_chat_upload(file, current_user.id)
+    signed_url = safe_chat_media_url(storage_path)
+
+    if not signed_url:
+        try:
+            delete_chat_media(storage_path)
+        except Exception:
+            logger.exception("Could not clean up chat media after signing failure")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not prepare uploaded chat media.",
+        )
+
+    return {
+        "success": True,
+        "media_url": signed_url,
+        "media_path": storage_path,
+        "media_type": media_type,
     }
 
 
