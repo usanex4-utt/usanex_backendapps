@@ -26,9 +26,12 @@ engine = create_engine(
     DATABASE_URL,
     pool_pre_ping=True,
     pool_recycle=300,
-    pool_size=3,
-    max_overflow=1,
-    pool_timeout=5,
+    # Keep enough connections for concurrent API requests without
+    # exhausting the hosted Postgres connection budget.
+    pool_size=5,
+    max_overflow=5,
+    pool_timeout=15,
+    pool_use_lifo=True,
     connect_args={
         "connect_timeout": 5,
         "application_name": "usanex-backend",
