@@ -44,6 +44,29 @@ engine = create_engine(
 )
 
 # Diagnostic-only SQL timing. Does not log query parameters or change query behavior.
+# Diagnostic-only connection lease timing. This measures how long a checked-out
+# connection stays in use; SQLAlchemy's public pool events do not expose the
+# time spent waiting before checkout completes.
+@event.listens_for(engine, "checkout")
+def _record_connection_checkout(dbapi_connection, connection_record, connection_proxy):
+    connection_record.info["_usanex_checkout_started"] = time.perf_counter()
+
+
+@event.listens_for(engine, "checkin")
+def _log_connection_checkin(dbapi_connection, connection_record):
+    started = connection_record.info.pop("_usanex_checkout_started", None)
+    if started is None:
+        return
+
+    duration_ms = (time.perf_counter() - started) * 1000
+    if duration_ms >= SLOW_QUERY_THRESHOLD_MS:
+        logger.warning(
+            "DB_CONNECTION_LEASE %.0fms pool=%s",
+            duration_ms,
+            engine.pool.status(),
+        )
+
+
 @event.listens_for(engine, "before_cursor_execute")
 def _record_query_start(conn, cursor, statement, parameters, context, executemany):
     conn.info.setdefault("_usanex_query_started", []).append(time.perf_counter())
