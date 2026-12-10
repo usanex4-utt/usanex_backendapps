@@ -25,6 +25,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -129,19 +130,49 @@ async def create_authenticated_session(
     return session_token
 
 
+def _lookup_session_in_db(db: Session, session_token: str):
+    """Run the complete synchronous session lookup without blocking the event loop."""
+    session = (
+        db.query(UserSession)
+        .filter(UserSession.session_token == session_token)
+        .first()
+    )
+
+    if session is None:
+        db.rollback()
+        return None, None
+
+    user_id = session.user_id
+    if not getattr(session, "is_active", True):
+        db.rollback()
+        return None, user_id
+
+    expires_at = session.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+    if datetime.now(timezone.utc) >= expires_at:
+        db.delete(session)
+        db.commit()
+        return None, user_id
+
+    # Return only scalar values; do not pass an ORM session row across threads.
+    db.rollback()
+    return user_id, expires_at
+
+
 async def get_valid_session(
     db: Session,
     session_token: str | None,
 ):
     """
     Resolve a session using Redis first and PostgreSQL as the source-of-truth
-    fallback. Release the SQLAlchemy transaction before awaiting Redis.
+    fallback. Synchronous SQLAlchemy work runs in a worker thread.
     """
     if not session_token:
         return None
 
     # Fast path: Redis already validates the cached expiry timestamp.
-    # The user row is still loaded from PostgreSQL by the caller.
     redis_started = time.perf_counter()
     try:
         cached_user_id = await asyncio.wait_for(
@@ -149,7 +180,6 @@ async def get_valid_session(
             timeout=1.5,
         )
     except asyncio.TimeoutError:
-        # A slow Redis cache must not hold up every authenticated API call.
         cached_user_id = None
     finally:
         redis_elapsed_ms = (time.perf_counter() - redis_started) * 1000
@@ -159,42 +189,23 @@ async def get_valid_session(
     if cached_user_id is not None:
         return {"user_id": cached_user_id, "is_active": True}
 
-    # Cache miss / Redis outage: validate against the database.
+    # Cache miss / Redis outage: keep blocking SQLAlchemy work off the event loop.
     db_started = time.perf_counter()
-    session = (
-        db.query(UserSession)
-        .filter(UserSession.session_token == session_token)
-        .first()
+    user_id, expires_at = await run_in_threadpool(
+        _lookup_session_in_db, db, session_token
     )
     db_elapsed_ms = (time.perf_counter() - db_started) * 1000
     if db_elapsed_ms >= 250:
         logger.warning("AUTH_TIMING db_session_lookup %.1fms", db_elapsed_ms)
 
-    if session is None:
-        db.rollback()
+    if user_id is None:
         await session_service.delete_session(session_token)
         return None
 
-    user_id = session.user_id
-    is_active = getattr(session, "is_active", True)
-    expires_at = session.expires_at
-
-    if not is_active:
-        db.rollback()
+    if expires_at is None:
         await session_service.delete_session(session_token, user_id)
         return None
 
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-
-    if datetime.now(timezone.utc) >= expires_at:
-        db.delete(session)
-        db.commit()
-        await session_service.delete_session(session_token, user_id)
-        return None
-
-    # Copy scalar values and end the read transaction before Redis I/O.
-    db.rollback()
     await session_service.cache_session(session_token, user_id, expires_at)
     return {"user_id": user_id, "is_active": True}
 
@@ -226,7 +237,9 @@ async def get_current_user_from_request(
         user_id = session.user_id
 
     user_lookup_started = time.perf_counter()
-    user = db.query(User).filter(User.id == user_id).first()
+    user = await run_in_threadpool(
+        lambda: db.query(User).filter(User.id == user_id).first()
+    )
     user_lookup_elapsed_ms = (time.perf_counter() - user_lookup_started) * 1000
     if user_lookup_elapsed_ms >= 250:
         logger.warning("AUTH_TIMING user_lookup %.1fms", user_lookup_elapsed_ms)
