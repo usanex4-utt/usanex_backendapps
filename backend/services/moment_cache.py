@@ -8,6 +8,7 @@ per-viewer `has_unviewed` state, so they are invalidated on every view
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 
@@ -32,7 +33,10 @@ def cache_key(surface: str, ident: str) -> str:
 async def get_cache(surface: str, ident: str):
     """Return the cached payload, or None on miss / decode error."""
     try:
-        value = await get_redis().get(cache_key(surface, ident))
+        value = await asyncio.wait_for(
+            get_redis().get(cache_key(surface, ident)),
+            timeout=1.0,
+        )
         if value is None:
             return None
         return json.loads(value)
@@ -44,10 +48,13 @@ async def get_cache(surface: str, ident: str):
 async def set_cache(surface: str, ident: str, payload: dict) -> None:
     """Store `payload` under the surface's TTL."""
     try:
-        await get_redis().set(
-            cache_key(surface, ident),
-            json.dumps(payload, default=str),
-            ex=TTL.get(surface, DEFAULT_TTL),
+        await asyncio.wait_for(
+            get_redis().set(
+                cache_key(surface, ident),
+                json.dumps(payload, default=str),
+                ex=TTL.get(surface, DEFAULT_TTL),
+            ),
+            timeout=1.0,
         )
     except Exception as exc:
         logger.warning("moment_cache.set failed: %s", exc)
