@@ -996,6 +996,48 @@ def _last_seen_value(user) -> str | None:
     return value.isoformat() if value else None
 
 
+def _update_ws_message_receipt(
+    message_id: int,
+    receiver_id: int,
+    receipt_type: str,
+    sender_id: int | None = None,
+):
+    """Update one WebSocket receipt using a short-lived DB session."""
+    event_db = SessionLocal()
+    try:
+        query = event_db.query(ChatMessage).filter(
+            ChatMessage.id == message_id,
+            ChatMessage.receiver_id == receiver_id,
+            ChatMessage.is_deleted == 0,
+        )
+        if sender_id is not None:
+            query = query.filter(ChatMessage.sender_id == sender_id)
+
+        message = query.first()
+        if message is None:
+            return None
+
+        if receipt_type == "delivered":
+            if message.is_delivered:
+                return None
+            message.is_delivered = 1
+        elif receipt_type == "read":
+            if message.is_read:
+                return None
+            message.is_read = 1
+        else:
+            return None
+
+        event = (message.sender_id, message.id)
+        event_db.commit()
+        return event
+    except Exception:
+        event_db.rollback()
+        raise
+    finally:
+        event_db.close()
+
+
 # ========================================================
 # CHAT PRESENCE / TYPING WEBSOCKET
 # ========================================================
@@ -1100,9 +1142,15 @@ async def chat_presence_websocket(
         partner_id = partner.id
         partner_last_seen = _last_seen_value(partner)
 
+        # Release the authentication DB connection before the long-lived socket loop.
+        db.close()
+
         # ---------------------------------------------
         # Connect
         # ---------------------------------------------
+        # Release the authentication DB connection before the long-lived socket loop.
+        db.close()
+
         await websocket.accept()
         await chat_manager.connect(current_user.id, websocket)
         registered = True
@@ -1160,22 +1208,17 @@ async def chat_presence_websocket(
                 ):
                     continue
 
-                message = (
-                    db.query(ChatMessage)
-                    .filter(
-                        ChatMessage.id == message_id,
-                        ChatMessage.sender_id == partner_id,
-                        ChatMessage.receiver_id == current_user.id,
-                        ChatMessage.is_deleted == 0,
-                    )
-                    .first()
+                receipt = _update_ws_message_receipt(
+                    message_id,
+                    current_user.id,
+                    "delivered",
+                    sender_id=partner_id,
                 )
-                if message and not message.is_delivered:
-                    message.is_delivered = 1
-                    db.commit()
+                if receipt:
+                    sender_id, updated_message_id = receipt
                     await chat_manager.send_to_user(
-                        partner_id,
-                        {"type": "delivered", "message_id": message.id},
+                        sender_id,
+                        {"type": "delivered", "message_id": updated_message_id},
                     )
 
             elif event_type == "read":
@@ -1185,22 +1228,17 @@ async def chat_presence_websocket(
                 ):
                     continue
 
-                message = (
-                    db.query(ChatMessage)
-                    .filter(
-                        ChatMessage.id == message_id,
-                        ChatMessage.sender_id == partner_id,
-                        ChatMessage.receiver_id == current_user.id,
-                        ChatMessage.is_deleted == 0,
-                    )
-                    .first()
+                receipt = _update_ws_message_receipt(
+                    message_id,
+                    current_user.id,
+                    "read",
+                    sender_id=partner_id,
                 )
-                if message and not message.is_read:
-                    message.is_read = 1
-                    db.commit()
+                if receipt:
+                    sender_id, updated_message_id = receipt
                     await chat_manager.send_to_user(
-                        partner_id,
-                        {"type": "read", "message_id": message.id},
+                        sender_id,
+                        {"type": "read", "message_id": updated_message_id},
                     )
 
     except WebSocketDisconnect:
@@ -1578,21 +1616,16 @@ async def home_chat_websocket(websocket: WebSocket):
                 ):
                     continue
 
-                message = (
-                    db.query(ChatMessage)
-                    .filter(
-                        ChatMessage.id == message_id,
-                        ChatMessage.receiver_id == current_user.id,
-                        ChatMessage.is_deleted == 0,
-                    )
-                    .first()
+                receipt = _update_ws_message_receipt(
+                    message_id,
+                    current_user.id,
+                    "delivered",
                 )
-                if message and not message.is_delivered:
-                    message.is_delivered = 1
-                    db.commit()
+                if receipt:
+                    sender_id, updated_message_id = receipt
                     await chat_manager.send_to_user(
-                        message.sender_id,
-                        {"type": "delivered", "message_id": message.id},
+                        sender_id,
+                        {"type": "delivered", "message_id": updated_message_id},
                     )
 
     except WebSocketDisconnect:
