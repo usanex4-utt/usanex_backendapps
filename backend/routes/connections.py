@@ -708,8 +708,10 @@ async def get_connection_requests(
 ):
     current_user = await get_authenticated_user(request, db)
 
+    # Fetch pending requests and sender profiles in one query (avoid N+1 queries).
     rows = (
-        db.query(ConnectionRequest)
+        db.query(ConnectionRequest, User)
+        .join(User, User.id == ConnectionRequest.sender_id)
         .filter(
             ConnectionRequest.receiver_id == current_user.id,
             ConnectionRequest.status == "pending",
@@ -719,10 +721,7 @@ async def get_connection_requests(
     )
 
     result = []
-    for row in rows:
-        sender = db.query(User).filter(User.id == row.sender_id).first()
-        if sender is None:
-            continue
+    for row, sender in rows:
         result.append({
             "id": row.id,
             "request_id": row.id,
