@@ -184,7 +184,7 @@ async def get_valid_session(
     finally:
         redis_elapsed_ms = (time.perf_counter() - redis_started) * 1000
         if redis_elapsed_ms >= 250:
-            logger.warning("AUTH_TIMING redis_session_lookup %.1fms", redis_elapsed_ms)
+            logger.warning("REDIS_SESSION_LOOKUP %.1fms", redis_elapsed_ms)
 
     if cached_user_id is not None:
         return {"user_id": cached_user_id, "is_active": True}
@@ -220,6 +220,7 @@ async def get_current_user_from_request(
     Returns the User row (or None if no session). Raises 403 if the
     account has been deactivated since the session was issued.
     """
+    auth_total_started = time.perf_counter()
     session_token = request.cookies.get(SESSION_COOKIE_NAME)
 
     if not session_token:
@@ -229,6 +230,8 @@ async def get_current_user_from_request(
 
     session = await get_valid_session(db=db, session_token=session_token)
     if session is None:
+        auth_total_ms = (time.perf_counter() - auth_total_started) * 1000
+        logger.warning("AUTH_TOTAL %.1fms result=unauthenticated", auth_total_ms)
         return None
 
     if isinstance(session, dict):
@@ -242,7 +245,7 @@ async def get_current_user_from_request(
     )
     user_lookup_elapsed_ms = (time.perf_counter() - user_lookup_started) * 1000
     if user_lookup_elapsed_ms >= 250:
-        logger.warning("AUTH_TIMING user_lookup %.1fms", user_lookup_elapsed_ms)
+        logger.warning("DB_USER_LOOKUP %.1fms", user_lookup_elapsed_ms)
 
     if user is not None and not getattr(user, "is_active", True):
         raise HTTPException(
@@ -250,6 +253,8 @@ async def get_current_user_from_request(
             detail="This account is inactive.",
         )
 
+    auth_total_ms = (time.perf_counter() - auth_total_started) * 1000
+    logger.warning("AUTH_TOTAL %.1fms result=%s", auth_total_ms, "ok" if user is not None else "missing_user")
     return user
 
 
