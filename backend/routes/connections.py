@@ -24,7 +24,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from sqlalchemy import case, func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from ..database.database import get_db
 from ..database.models import (
@@ -293,23 +293,11 @@ async def get_follow_status(
 ):
     current_user = await get_authenticated_user(request, db)
 
-    # Resolve the target and follow state in one database round-trip.
-    follow_row = (
-        db.query(User.id, UserFollow.id)
-        .outerjoin(
-            UserFollow,
-            (UserFollow.follower_id == current_user.id)
-            & (UserFollow.following_id == User.id),
-        )
-        .filter(User.user_id == user_id.strip())
-        .first()
-    )
-    if follow_row is None:
+    target_user = db.query(User).filter(User.user_id == user_id.strip()).first()
+    if target_user is None:
         raise HTTPException(status_code=404, detail="User not found")
 
-    target_user_id, follow_id = follow_row
-
-    if target_user_id == current_user.id:
+    if target_user.id == current_user.id:
         return {
             "success": True,
             "is_following": False,
@@ -317,7 +305,7 @@ async def get_follow_status(
             "status": "not_following",
         }
 
-    following = follow_id is not None
+    following = get_follow(db, current_user.id, target_user.id) is not None
     return {
         "success": True,
         "is_following": following,
@@ -708,10 +696,8 @@ async def get_connection_requests(
 ):
     current_user = await get_authenticated_user(request, db)
 
-    # Fetch pending requests and sender profiles in one query (avoid N+1 queries).
     rows = (
-        db.query(ConnectionRequest, User)
-        .join(User, User.id == ConnectionRequest.sender_id)
+        db.query(ConnectionRequest)
         .filter(
             ConnectionRequest.receiver_id == current_user.id,
             ConnectionRequest.status == "pending",
@@ -720,8 +706,30 @@ async def get_connection_requests(
         .all()
     )
 
+    if not rows:
+        return {"success": True, "requests": []}
+
+    # ✅ OPTIMIZED: single query for all senders (no N+1)
+    sender_ids = {row.sender_id for row in rows}
+    senders = (
+        db.query(User)
+        .options(load_only(
+            User.id,
+            User.user_id,
+            User.username,
+            User.name,
+            User.profile_photo,
+        ))
+        .filter(User.id.in_(sender_ids))
+        .all()
+    )
+    sender_map = {u.id: u for u in senders}
+
     result = []
-    for row, sender in rows:
+    for row in rows:
+        sender = sender_map.get(row.sender_id)
+        if sender is None:
+            continue
         result.append({
             "id": row.id,
             "request_id": row.id,
@@ -745,22 +753,56 @@ async def get_connection_notifications(
 ):
     current_user = await get_authenticated_user(request, db)
 
-    # Fetch notifications, sender details, and related request in one query.
     rows = (
-        db.query(ConnectionNotification, User, ConnectionRequest)
-        .join(User, User.id == ConnectionNotification.sender_id)
-        .outerjoin(
-            ConnectionRequest,
-            ConnectionRequest.id == ConnectionNotification.connection_request_id,
-        )
+        db.query(ConnectionNotification)
         .filter(ConnectionNotification.receiver_id == current_user.id)
         .order_by(ConnectionNotification.id.desc())
         .limit(NOTIFICATIONS_PAGE_LIMIT)
         .all()
     )
 
+    if not rows:
+        return {"success": True, "notifications": []}
+
+    # ✅ OPTIMIZED: single query for all senders (no N+1)
+    sender_ids = {row.sender_id for row in rows}
+    senders = (
+        db.query(User)
+        .options(load_only(
+            User.id,
+            User.user_id,
+            User.username,
+            User.name,
+            User.profile_photo,
+        ))
+        .filter(User.id.in_(sender_ids))
+        .all()
+    )
+    sender_map = {u.id: u for u in senders}
+
+    # ✅ OPTIMIZED: single query for all connection requests (no N+1)
+    request_ids = {
+        row.connection_request_id
+        for row in rows
+        if row.connection_request_id is not None
+    }
+    request_map = {}
+    if request_ids:
+        request_rows = (
+            db.query(ConnectionRequest)
+            .filter(ConnectionRequest.id.in_(request_ids))
+            .all()
+        )
+        request_map = {r.id: r for r in request_rows}
+
     result = []
-    for row, sender, request_row in rows:
+    for row in rows:
+        sender = sender_map.get(row.sender_id)
+        if sender is None:
+            continue
+
+        request_row = request_map.get(row.connection_request_id)
+
         if row.notification_type == "connection_request":
             message = f"Request sent by @{sender.username} ({sender.user_id})"
         elif row.notification_type == "connection_accepted":
@@ -772,9 +814,6 @@ async def get_connection_notifications(
         else:
             message = "You have a new notification."
 
-        related_request_id = (
-            request_row.id if request_row else row.connection_request_id
-        )
         result.append({
             "id": row.id,
             "notification_id": row.id,
@@ -786,10 +825,16 @@ async def get_connection_notifications(
             "sender_name": sender.name,
             "sender_profile_picture": sender.profile_photo,
             "message": message,
-            "connection_request_id": related_request_id,
-            "request_id": related_request_id,
+            "connection_request_id": (
+                request_row.id if request_row else row.connection_request_id
+            ),
+            "request_id": (
+                request_row.id if request_row else row.connection_request_id
+            ),
             "is_read": bool(row.is_read),
-            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "created_at": (
+                row.created_at.isoformat() if row.created_at else None
+            ),
         })
 
     return {"success": True, "notifications": result}
@@ -927,10 +972,6 @@ async def remove_personal_category(
 # ============================================================
 # HOME CONNECTIONS
 # ============================================================
-
-# ============================================================
-# HOME CONNECTIONS
-# ============================================================
 @router.get("")
 @router.get("/")
 async def get_connections(
@@ -976,6 +1017,13 @@ async def get_connections(
     # Fetch all connected users in one query
     user_rows = (
         db.query(User)
+        .options(load_only(
+            User.id,
+            User.user_id,
+            User.username,
+            User.name,
+            User.profile_photo,
+        ))
         .filter(User.id.in_(other_ids))
         .all()
     )
@@ -1084,7 +1132,6 @@ async def get_connections(
         "connections": users,
     }
 
-        
 
 @router.post("/request/cancel")
 async def cancel_connection_request(
