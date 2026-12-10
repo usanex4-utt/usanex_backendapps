@@ -16,6 +16,7 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from fastapi.concurrency import run_in_threadpool
 
 from sqlalchemy.orm import Session
 
@@ -219,10 +220,10 @@ async def _authenticate_ws(
     if session is None:
         return None
 
-    user = (
-        db.query(User)
-        .filter(User.id == session.user_id)
-        .first()
+    # get_valid_session returns a small dict on both Redis and DB paths.
+    user_id = session.get("user_id") if isinstance(session, dict) else session.user_id
+    user = await run_in_threadpool(
+        lambda: db.query(User).filter(User.id == user_id).first()
     )
 
     if user is None:
