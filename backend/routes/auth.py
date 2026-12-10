@@ -130,15 +130,19 @@ async def get_valid_session(
     session_token: str | None,
 ):
     """
-    Resolve a raw token to a `UserSession` row, or None.
-
-    Side effects (same as before):
-        - deletes stale / inactive / expired sessions
-        - re-warms the Redis cache for live sessions
+    Resolve a session using Redis first and PostgreSQL as the source-of-truth
+    fallback. Release the SQLAlchemy transaction before awaiting Redis.
     """
     if not session_token:
         return None
 
+    # Fast path: Redis already validates the cached expiry timestamp.
+    # The user row is still loaded from PostgreSQL by the caller.
+    cached_user_id = await session_service.get_session_user(session_token)
+    if cached_user_id is not None:
+        return {"user_id": cached_user_id, "is_active": True}
+
+    # Cache miss / Redis outage: validate against the database.
     session = (
         db.query(UserSession)
         .filter(UserSession.session_token == session_token)
@@ -146,24 +150,32 @@ async def get_valid_session(
     )
 
     if session is None:
+        db.rollback()
         await session_service.delete_session(session_token)
         return None
 
-    if not getattr(session, "is_active", True):
-        await session_service.delete_session(session_token, session.user_id)
+    user_id = session.user_id
+    is_active = getattr(session, "is_active", True)
+    expires_at = session.expires_at
+
+    if not is_active:
+        db.rollback()
+        await session_service.delete_session(session_token, user_id)
         return None
 
-    expires_at = session.expires_at
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
 
     if datetime.now(timezone.utc) >= expires_at:
         db.delete(session)
         db.commit()
-        await session_service.delete_session(session_token, session.user_id)
+        await session_service.delete_session(session_token, user_id)
         return None
 
-    return session
+    # Copy scalar values and end the read transaction before Redis I/O.
+    db.rollback()
+    await session_service.cache_session(session_token, user_id, expires_at)
+    return {"user_id": user_id, "is_active": True}
 
 
 async def get_current_user_from_request(
