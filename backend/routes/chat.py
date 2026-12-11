@@ -1169,9 +1169,17 @@ async def chat_presence_websocket(
                 await websocket.close(code=WS_CLOSE_UNAUTHORIZED)
                 return
 
-            await session_service.cache_session(
-                session_token, current_user.id, expires_at
-            )
+            # Redis cache warming is optional; the database session above
+            # has already been validated. Do not fail the WebSocket handshake
+            # if Redis is temporarily unavailable.
+            try:
+                await session_service.cache_session(
+                    session_token, current_user.id, expires_at
+                )
+            except Exception:
+                logger.exception(
+                    "Chat WS Redis cache write failed; continuing with database auth"
+                )
 
         # ---------------------------------------------
         # Partner + connection
