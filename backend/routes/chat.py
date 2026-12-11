@@ -1140,10 +1140,12 @@ async def chat_presence_websocket(
                 .first()
             )
             if session is None or not session.is_active:
+                logger.warning("Chat WS auth rejected: session missing or inactive")
                 await websocket.close(code=WS_CLOSE_UNAUTHORIZED)
                 return
 
             if session.expires_at is None:
+                logger.warning("Chat WS auth rejected: session expiry missing")
                 await websocket.close(code=WS_CLOSE_UNAUTHORIZED)
                 return
 
@@ -1152,6 +1154,7 @@ async def chat_presence_websocket(
                 expires_at = expires_at.replace(tzinfo=timezone.utc)
 
             if datetime.now(timezone.utc) >= expires_at:
+                logger.warning("Chat WS auth rejected: session expired")
                 await websocket.close(code=WS_CLOSE_UNAUTHORIZED)
                 return
 
@@ -1175,12 +1178,21 @@ async def chat_presence_websocket(
         # ---------------------------------------------
         partner = find_user(db, partner_user_id)
         if partner is None or not partner.is_active:
+            logger.warning(
+                "Chat WS rejected: partner missing/inactive (partner_user_id=%s)",
+                partner_user_id,
+            )
             await websocket.close(code=WS_CLOSE_NOT_FOUND)
             return
 
         try:
             require_connected(db, current_user.id, partner.id)
         except HTTPException:
+            logger.warning(
+                "Chat WS rejected: users are not connected (user_id=%s, partner_id=%s)",
+                current_user.id,
+                partner.id,
+            )
             await websocket.close(code=WS_CLOSE_FORBIDDEN)
             return
 
@@ -1193,9 +1205,6 @@ async def chat_presence_websocket(
         # ---------------------------------------------
         # Connect
         # ---------------------------------------------
-        # Release the authentication DB connection before the long-lived socket loop.
-        db.close()
-
         await websocket.accept()
         await chat_manager.connect(current_user.id, websocket)
         registered = True
