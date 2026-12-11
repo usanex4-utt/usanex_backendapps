@@ -1112,7 +1112,16 @@ async def chat_presence_websocket(
             await websocket.close(code=WS_CLOSE_UNAUTHORIZED)
             return
 
-        cached = await session_service.get_session(session_token)
+        # Redis is only a session cache. If it is unavailable, continue
+        # with the authoritative UserSession database lookup below.
+        try:
+            cached = await session_service.get_session(session_token)
+        except Exception:
+            logger.exception(
+                "Chat WS Redis session lookup failed; falling back to database"
+            )
+            cached = None
+
         if cached:
             current_user = (
                 db.query(User)
