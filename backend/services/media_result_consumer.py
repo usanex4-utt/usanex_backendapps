@@ -20,6 +20,7 @@ import logging
 from backend.core.redis_client import get_redis
 from backend.database.database import SessionLocal
 from backend.database.models import Reel, ReelDownload
+from backend.services.feed_cache import invalidate_profile_feeds
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,15 @@ def _save_thumbnail_result(result: dict) -> None:
         reel.thumbnail_file_key = thumbnail.get("fileKey")
         db.commit()
         logger.info("[media-result] Thumbnail updated for reel %s", reel_id)
+
+        # The profile feed may have been cached before this background
+        # thumbnail job completed. Clear it so the next profile request
+        # receives the newly persisted thumbnail_url.
+        await invalidate_profile_feeds(reel.user_id)
+        logger.info(
+            "[media-result] Profile feed invalidated for reel %s",
+            reel_id,
+        )
 
     except Exception:
         db.rollback()
