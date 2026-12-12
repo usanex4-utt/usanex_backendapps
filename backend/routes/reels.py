@@ -1119,6 +1119,48 @@ def get_saved_reels(
 
 
 # =========================================================
+# THUMBNAIL BACKFILL
+# =========================================================
+
+
+@router.post("/me/thumbnails/backfill")
+async def backfill_my_reel_thumbnails(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Queue one thumbnail job for each of the signed-in user's reels missing one."""
+    reels = (
+        db.query(Reel)
+        .filter(
+            Reel.user_id == current_user.id,
+            or_(Reel.thumbnail_url.is_(None), Reel.thumbnail_url == ""),
+            Reel.video_url.isnot(None),
+            Reel.video_url != "",
+            ~Reel.status.in_(["deleting", "deleted"]),
+        )
+        .order_by(Reel.id.asc())
+        .limit(100)
+        .all()
+    )
+
+    queued = 0
+    skipped = []
+    for reel in reels:
+        if await enqueue_thumbnail_batch(reel.id, reel.video_url):
+            queued += 1
+        else:
+            skipped.append(reel.id)
+
+    return {
+        "success": True,
+        "found": len(reels),
+        "queued": queued,
+        "skipped_ids": skipped,
+        "message": "Thumbnail jobs queued; thumbnails will save automatically when processing completes.",
+    }
+
+
+# =========================================================
 # UPLOAD
 # =========================================================
 
