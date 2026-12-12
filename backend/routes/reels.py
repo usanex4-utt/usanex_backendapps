@@ -2246,35 +2246,20 @@ async def share_reel(
         raise HTTPException(status_code=404, detail="Reel not found")
     ensure_reel_access(db, reel, current_user)
 
-    # Count each account only once per Reel, regardless of how many people
-    # they share it with or how many times they repeat the share action.
-    already_counted = db.query(ReelShare.id).filter(
-        ReelShare.user_id == current_user.id,
-        ReelShare.reel_id == reel_id,
-    ).first() is not None
-
-    interaction_id = None
-    if not already_counted:
-        share_type = payload.share_type.strip() if payload.share_type else None
-        db.add(ReelShare(
-            user_id=current_user.id,
-            reel_id=reel_id,
-            share_type=share_type,
-            created_at=utc_now(),
-        ))
-        interaction = create_interaction(
-            db, user_id=current_user.id, reel=reel,
-            event_type="share", shared=True,
-        )
-        interaction_id = interaction.id
-
-    # Recalculate from distinct accounts so old duplicate rows do not keep
-    # the displayed count inflated.
-    reel.share_count = int(
-        db.query(func.count(func.distinct(ReelShare.user_id)))
-        .filter(ReelShare.reel_id == reel_id)
-        .scalar() or 0
+    # Instagram-style total share events: every completed share action counts,
+    # including repeated shares by the same account.
+    share_type = payload.share_type.strip() if payload.share_type else None
+    db.add(ReelShare(
+        user_id=current_user.id,
+        reel_id=reel_id,
+        share_type=share_type,
+        created_at=utc_now(),
+    ))
+    interaction = create_interaction(
+        db, user_id=current_user.id, reel=reel,
+        event_type="share", shared=True,
     )
+    reel.share_count = (reel.share_count or 0) + 1
     db.commit()
 
     await invalidate_feed_cache()
@@ -2282,8 +2267,7 @@ async def share_reel(
     return {
         "success": True,
         "share_count": reel.share_count,
-        "already_counted": already_counted,
-        "interaction_id": interaction_id,
+        "interaction_id": interaction.id,
     }
 
 
