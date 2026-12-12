@@ -71,8 +71,6 @@ async def startup(app: FastAPI) -> dict[str, Any]:
     except Exception as exc:
         logger.warning("[Usanex] Redis ping raised error: %s", exc)
 
-    media_result_task: asyncio.Task | None = None
-
     if redis_ok:
         logger.info("[Usanex] Redis connected successfully")
         try:
@@ -82,14 +80,17 @@ async def startup(app: FastAPI) -> dict[str, Any]:
             logger.warning(
                 "[Usanex] WebSocket Redis Manager failed to start: %s", exc
             )
-
-        media_result_task = asyncio.create_task(consume_media_results())
-        logger.info("[Usanex] Media Result Consumer started")
     else:
         logger.warning(
             "[Usanex] Redis is not reachable at startup; "
             "continuing in degraded mode"
         )
+
+    # Start the result consumer even if the initial PING failed.
+    # It retries Redis operations in its own loop and can recover when
+    # Redis becomes reachable without requiring an API redeploy/restart.
+    media_result_task = asyncio.create_task(consume_media_results())
+    logger.info("[Usanex] Media Result Consumer task scheduled")
 
     # 5. Self-ping
     ping_task = asyncio.create_task(_self_ping_loop())
