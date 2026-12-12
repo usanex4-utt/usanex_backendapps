@@ -56,6 +56,10 @@ from .routes import (
     users,
 )
 
+from .ai_spirit import models as ai_spirit_models 
+from .ai_spirit.routes import spirit as ai_spirit
+
+
 logger = logging.getLogger(__name__)
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -191,7 +195,7 @@ app.include_router(admin_dashboard.router)
 app.include_router(admin_nexa.router)
 app.include_router(notifications.router)
 app.include_router(internal_push.router)
-
+app.include_router(ai_spirit.router)
 
 # =========================================================
 # ROOT + HEALTH

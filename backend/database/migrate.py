@@ -654,3 +654,25 @@ def run_migrations():
     # -----------------------------------------------------
 
     print("[Usanex Migration] Completed successfully.", flush=True)
+
+    # -----------------------------------------------------
+    # 11. AI Spirit memory sharing permissions
+    # -----------------------------------------------------
+
+    with engine.begin() as connection:
+        connection.execute(text("""
+            ALTER TABLE IF EXISTS ai_spirit_memories
+            ADD COLUMN IF NOT EXISTS is_shareable
+            BOOLEAN NOT NULL DEFAULT FALSE
+        """))
+
+    print(
+        "[Usanex Migration] AI Spirit memory sharing checked.",
+        flush=True,
+    )
+
+    # -----------------------------------------------------
+    # 12. Migration completed
+    # -----------------------------------------------------
+
+    print("[Usanex Migration] Completed successfully.", flush=True)

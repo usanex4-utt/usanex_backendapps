@@ -1,8 +1,6 @@
+
 """
 Application lifespan: startup and shutdown sequence.
-
-Extracted from main.py so the FastAPI entry point stays a thin router
-wiring file. Order of operations matches the original startup logic.
 """
 
 from __future__ import annotations
@@ -30,29 +28,40 @@ from backend.websocket.redis_manager import redis_ws_manager
 
 logger = logging.getLogger(__name__)
 
-# Public backend URL polled to keep the free tier warm.
 SELF_PING_URL = "https://usanex-backendapps.onrender.com/health"
 SELF_PING_INTERVAL = 600.0
 SELF_PING_TIMEOUT = 20.0
 
 
+async def _self_ping_loop() -> None:
+    """Poll the public URL every 10 minutes to keep the free tier warm."""
+    async with httpx.AsyncClient(timeout=SELF_PING_TIMEOUT) as client:
+        while True:
+            try:
+                await asyncio.sleep(SELF_PING_INTERVAL)
+                response = await client.get(SELF_PING_URL)
+                response.raise_for_status()
+                logger.debug("[Usanex] Self-ping successful")
+            except asyncio.CancelledError:
+                logger.info("[Usanex] Self-ping task cancelled")
+                raise
+            except Exception as exc:
+                logger.warning("[Usanex] Self-ping failed: %s", exc)
+
+
 async def startup(app: FastAPI) -> dict[str, Any]:
-    """
-    Run all boot-time work. Returns a handle dict consumed by `shutdown()`.
-    """
+    """Run all boot-time work."""
     configure_logging()
     logger.info("[Usanex] Starting application...")
 
-    # 1. Firebase Admin
     init_firebase()
     logger.info("[Usanex] Firebase Admin initialized")
 
-    # 2. pgvector extension
     with engine.begin() as conn:
         conn.execute(_sql_text("CREATE EXTENSION IF NOT EXISTS vector"))
     logger.info("[Usanex] pgvector extension ready")
 
-    # 3. Schema
+    # All model modules must be imported before this create_all call.
     Base.metadata.create_all(bind=engine)
     logger.info("[Usanex] Database tables created successfully")
 
@@ -62,7 +71,6 @@ async def startup(app: FastAPI) -> dict[str, Any]:
     run_moment_migrations()
     logger.info("[Usanex] Moment schema ready")
 
-    # 4. Redis
     init_redis()
 
     redis_ok = False
@@ -78,7 +86,8 @@ async def startup(app: FastAPI) -> dict[str, Any]:
             logger.info("[Usanex] WebSocket Redis Manager started")
         except Exception as exc:
             logger.warning(
-                "[Usanex] WebSocket Redis Manager failed to start: %s", exc
+                "[Usanex] WebSocket Redis Manager failed to start: %s",
+                exc,
             )
     else:
         logger.warning(
@@ -92,7 +101,7 @@ async def startup(app: FastAPI) -> dict[str, Any]:
     media_result_task = asyncio.create_task(consume_media_results())
     logger.info("[Usanex] Media Result Consumer task scheduled")
 
-    # 5. Self-ping
+    # Start self-ping task.
     ping_task = asyncio.create_task(_self_ping_loop())
 
     return {
@@ -102,7 +111,7 @@ async def startup(app: FastAPI) -> dict[str, Any]:
 
 
 async def shutdown(handles: dict[str, Any]) -> None:
-    """Reverse of `startup()`. Cancels tasks, closes pools."""
+    """Cancel background tasks and close connections."""
     media_result_task = handles.get("media_result_task")
     ping_task = handles.get("ping_task")
 
@@ -127,7 +136,8 @@ async def shutdown(handles: dict[str, Any]) -> None:
         await redis_ws_manager.stop()
     except Exception as exc:
         logger.warning(
-            "[Usanex] Error stopping WebSocket Redis Manager: %s", exc
+            "[Usanex] Error stopping WebSocket Redis Manager: %s",
+            exc,
         )
 
     try:
@@ -136,19 +146,3 @@ async def shutdown(handles: dict[str, Any]) -> None:
         logger.warning("[Usanex] Error closing Redis: %s", exc)
 
     logger.info("[Usanex] Shutdown complete")
-
-
-async def _self_ping_loop() -> None:
-    """Poll the public URL every 10 minutes to keep the free tier warm."""
-    async with httpx.AsyncClient(timeout=SELF_PING_TIMEOUT) as client:
-        while True:
-            try:
-                await asyncio.sleep(SELF_PING_INTERVAL)
-                response = await client.get(SELF_PING_URL)
-                response.raise_for_status()
-                logger.debug("[Usanex] Self-ping successful")
-            except asyncio.CancelledError:
-                logger.info("[Usanex] Self-ping task cancelled")
-                raise
-            except Exception as exc:
-                logger.warning("[Usanex] Self-ping failed: %s", exc)
