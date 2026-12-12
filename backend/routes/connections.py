@@ -1099,8 +1099,9 @@ async def cancel_connection_request(
     outgoing.updated_at = datetime.utcnow()
 
     notif = get_latest_notification_for_request(db, outgoing.id)
-    if notif is not None and hasattr(notif, "is_read"):
-        notif.is_read = 1
+    if notif is not None:
+        # A cancelled request must disappear from the recipient's notification list.
+        db.delete(notif)
 
     db.commit()
 
@@ -1110,3 +1111,33 @@ async def cancel_connection_request(
         "message": "Connection request cancelled",
         "request_id": outgoing.id,
     }
+
+
+# ============================================================
+# REQUEST STATUS (PROFILE PERSISTENCE)
+# ============================================================
+
+@router.get("/request/status/{user_id}")
+async def get_connection_request_status(
+    user_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    current_user = await get_authenticated_user(request, db)
+    target_user = db.query(User).filter(User.user_id == user_id.strip()).first()
+    if target_user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    if target_user.id == current_user.id:
+        return {"success": True, "status": "self"}
+
+    connection = get_pair_connection(db, current_user.id, target_user.id)
+    if connection:
+        return {"success": True, "status": "connected"}
+
+    outgoing = get_latest_request(db, current_user.id, target_user.id)
+    incoming = get_latest_request(db, target_user.id, current_user.id)
+    if outgoing and outgoing.status == "pending":
+        return {"success": True, "status": "pending_sent", "request_id": outgoing.id}
+    if incoming and incoming.status == "pending":
+        return {"success": True, "status": "pending_received", "request_id": incoming.id}
+    return {"success": True, "status": "none"}
