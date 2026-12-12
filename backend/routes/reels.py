@@ -2234,31 +2234,56 @@ async def share_reel(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    reel = get_reel_or_404(db, reel_id)
+    # Lock this Reel row so simultaneous share requests for the same Reel
+    # are processed one at a time (including repeated taps from one account).
+    reel = (
+        db.query(Reel)
+        .filter(Reel.id == reel_id)
+        .with_for_update()
+        .first()
+    )
+    if reel is None:
+        raise HTTPException(status_code=404, detail="Reel not found")
     ensure_reel_access(db, reel, current_user)
 
-    share_type = payload.share_type.strip() if payload.share_type else None
-    db.add(ReelShare(
-        user_id=current_user.id,
-        reel_id=reel_id,
-        share_type=share_type,
-        created_at=utc_now(),
-    ))
-    reel.share_count = (reel.share_count or 0) + 1
-    interaction = create_interaction(
-        db, user_id=current_user.id, reel=reel,
-        event_type="share", shared=True,
+    # Count each account only once per Reel, regardless of how many people
+    # they share it with or how many times they repeat the share action.
+    already_counted = db.query(ReelShare.id).filter(
+        ReelShare.user_id == current_user.id,
+        ReelShare.reel_id == reel_id,
+    ).first() is not None
+
+    interaction_id = None
+    if not already_counted:
+        share_type = payload.share_type.strip() if payload.share_type else None
+        db.add(ReelShare(
+            user_id=current_user.id,
+            reel_id=reel_id,
+            share_type=share_type,
+            created_at=utc_now(),
+        ))
+        interaction = create_interaction(
+            db, user_id=current_user.id, reel=reel,
+            event_type="share", shared=True,
+        )
+        interaction_id = interaction.id
+
+    # Recalculate from distinct accounts so old duplicate rows do not keep
+    # the displayed count inflated.
+    reel.share_count = int(
+        db.query(func.count(func.distinct(ReelShare.user_id)))
+        .filter(ReelShare.reel_id == reel_id)
+        .scalar() or 0
     )
     db.commit()
 
-    # The feed response is cached for up to 30 seconds. Clear cached feeds
-    # so other viewers receive the updated database share_count immediately.
     await invalidate_feed_cache()
 
     return {
         "success": True,
         "share_count": reel.share_count,
-        "interaction_id": interaction.id,
+        "already_counted": already_counted,
+        "interaction_id": interaction_id,
     }
 
 
