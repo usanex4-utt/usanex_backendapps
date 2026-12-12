@@ -33,7 +33,7 @@ RETRY_SLEEP_SECONDS = 2
 # Result handlers
 # ---------------------------------------------------------------------------
 
-def _save_thumbnail_result(result: dict) -> None:
+def _save_thumbnail_result(result: dict):
     """Persist the first uploaded thumbnail URL for a reel."""
     reel_id = result.get("reelId")
     thumbnails = result.get("thumbnails") or []
@@ -66,15 +66,7 @@ def _save_thumbnail_result(result: dict) -> None:
         reel.thumbnail_file_key = thumbnail.get("fileKey")
         db.commit()
         logger.info("[media-result] Thumbnail updated for reel %s", reel_id)
-
-        # The profile feed may have been cached before this background
-        # thumbnail job completed. Clear it so the next profile request
-        # receives the newly persisted thumbnail_url.
-        await invalidate_profile_feeds(reel.user_id)
-        logger.info(
-            "[media-result] Profile feed invalidated for reel %s",
-            reel_id,
-        )
+        return reel.user_id
 
     except Exception:
         db.rollback()
@@ -206,7 +198,15 @@ async def consume_media_results() -> None:
             result_type = result.get("type")
 
             if result_type == "thumbnail_batch":
-                await asyncio.to_thread(_save_thumbnail_result, result)
+                user_id = await asyncio.to_thread(
+                    _save_thumbnail_result, result
+                )
+                if user_id is not None:
+                    await invalidate_profile_feeds(user_id)
+                    logger.info(
+                        "[media-result] Profile feed invalidated for reel %s",
+                        result.get("reelId"),
+                    )
 
             elif result_type == "transcode":
                 await asyncio.to_thread(_save_transcode_result, result)
