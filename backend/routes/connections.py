@@ -40,6 +40,12 @@ from ..database.models import (
 )
 from .auth import get_current_user_from_request
 
+
+from backend.ai_spirit.models import (
+    AiSpirit,
+    AiSpiritConsent,
+)
+
 logger = logging.getLogger(__name__)
 
 # `redirect_slashes=False` prevents 307 loops on /api/connections.
@@ -939,9 +945,6 @@ async def remove_personal_category(
 # HOME CONNECTIONS
 # ============================================================
 
-# ============================================================
-# HOME CONNECTIONS
-# ============================================================
 @router.get("")
 @router.get("/")
 async def get_connections(
@@ -984,6 +987,26 @@ async def get_connections(
 
         user_rows = db.query(User).filter(User.id.in_(other_ids)).all()
         user_map = {user.id: user for user in user_rows}
+
+        enabled_spirit_ids = {
+            row.owner_id
+            for row in db.query(AiSpirit.owner_id).filter(
+                AiSpirit.owner_id.in_(other_ids),
+                AiSpirit.enabled.is_(True),
+            ).all()
+        }
+
+        consent_spirit_ids = {
+            row.owner_id
+            for row in db.query(AiSpiritConsent.owner_id).filter(
+                AiSpiritConsent.owner_id.in_(other_ids),
+                AiSpiritConsent.learning_enabled.is_(True),
+                AiSpiritConsent.allow_connected_users.is_(True),
+                AiSpiritConsent.revoked_at.is_(None),
+            ).all()
+        }
+
+        available_spirit_ids = enabled_spirit_ids & consent_spirit_ids
 
         category_rows = (
             db.query(UserConnectionCategory)
@@ -1057,6 +1080,7 @@ async def get_connections(
                 "connection_type": category,
                 "connection_status": "connected",
                 "is_connected": True,
+                "ai_spirit_available": other_id in available_spirit_ids,
                 "unread_count": unread_count_map.get(other_id, 0),
                 "last_message_at": (
                     last_message_at.isoformat() if last_message_at else None
@@ -1087,6 +1111,12 @@ async def cancel_connection_request(
     if target_user is None:
         raise HTTPException(status_code=404, detail="User not found")
 
+    if target_user.id == current_user.id:
+        raise HTTPException(
+            status_code=400,
+            detail="You cannot cancel a request to yourself",
+        )
+
     outgoing = get_latest_request(db, current_user.id, target_user.id)
     if outgoing is None or outgoing.status != "pending":
         return {
@@ -1100,7 +1130,6 @@ async def cancel_connection_request(
 
     notif = get_latest_notification_for_request(db, outgoing.id)
     if notif is not None:
-        # A cancelled request must disappear from the recipient's notification list.
         db.delete(notif)
 
     db.commit()
@@ -1123,21 +1152,57 @@ async def get_connection_request_status(
     request: Request,
     db: Session = Depends(get_db),
 ):
+    """Return the current connection state for profile buttons."""
     current_user = await get_authenticated_user(request, db)
-    target_user = db.query(User).filter(User.user_id == user_id.strip()).first()
+
+    target_user = (
+        db.query(User)
+        .filter(User.user_id == user_id.strip())
+        .first()
+    )
+
     if target_user is None:
         raise HTTPException(status_code=404, detail="User not found")
+
     if target_user.id == current_user.id:
         return {"success": True, "status": "self"}
 
-    connection = get_pair_connection(db, current_user.id, target_user.id)
+    connection = get_pair_connection(
+        db,
+        current_user.id,
+        target_user.id,
+    )
+
     if connection:
         return {"success": True, "status": "connected"}
 
-    outgoing = get_latest_request(db, current_user.id, target_user.id)
-    incoming = get_latest_request(db, target_user.id, current_user.id)
+    outgoing = get_latest_request(
+        db,
+        current_user.id,
+        target_user.id,
+    )
+
+    incoming = get_latest_request(
+        db,
+        target_user.id,
+        current_user.id,
+    )
+
     if outgoing and outgoing.status == "pending":
-        return {"success": True, "status": "pending_sent", "request_id": outgoing.id}
+        return {
+            "success": True,
+            "status": "pending_sent",
+            "request_id": outgoing.id,
+        }
+
     if incoming and incoming.status == "pending":
-        return {"success": True, "status": "pending_received", "request_id": incoming.id}
-    return {"success": True, "status": "none"}
+        return {
+            "success": True,
+            "status": "pending_received",
+            "request_id": incoming.id,
+        }
+
+    return {
+        "success": True,
+        "status": "none",
+    }

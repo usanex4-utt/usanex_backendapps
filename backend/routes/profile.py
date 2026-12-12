@@ -1,4 +1,9 @@
 
+import logging
+import os
+import tempfile
+from uuid import uuid4
+
 from fastapi import (
     APIRouter,
     Depends,
@@ -11,19 +16,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from uuid import uuid4
-import os
-import logging
-
-logger = logging.getLogger(__name__)
-
-import tempfile
-
 from ..services.uploadthing_service import (
     upload_media,
     delete_media,
 )
-
 from ..database.database import get_db
 from ..database.models import (
     Post,
@@ -34,6 +30,13 @@ from ..database.models import (
 )
 from .auth import get_current_user_from_request
 
+from backend.ai_spirit.models import (
+    AiSpirit,
+    AiSpiritConsent,
+)
+
+logger = logging.getLogger(__name__)
+
 
 # =========================================================
 # ROUTER
@@ -43,9 +46,6 @@ router = APIRouter(
     prefix="/api/profile",
     tags=["profile"],
 )
-
-
-
 
 
 # =========================================================
@@ -81,7 +81,6 @@ class PrivacyToggleBody(BaseModel):
 class ReelPreferencesBody(BaseModel):
     hide_reel_counts: bool | None = None
     disable_reel_downloads: bool | None = None
-    
 
 
 # =========================================================
@@ -94,10 +93,7 @@ def clean_optional_text(value):
 
     value = str(value).strip()
 
-    if not value:
-        return None
-
-    return value
+    return value or None
 
 
 # =========================================================
@@ -144,15 +140,15 @@ def can_view_user_content(
     target_user: User,
 ) -> bool:
 
-    # User can always view their own profile
+    # Own profile is always accessible.
     if current_user.id == target_user.id:
         return True
 
-    # Public account is visible to authenticated users
+    # Public profiles are accessible to authenticated users.
     if not bool(target_user.is_private):
         return True
 
-    # Private account is visible only to connected users
+    # Private profiles require an accepted connection.
     return is_connected(
         db=db,
         user_one_id=current_user.id,
@@ -164,7 +160,10 @@ def can_view_user_content(
 # CONNECTED USER IDS
 # =========================================================
 
-def get_connected_user_ids(db: Session, user_id: int):
+def get_connected_user_ids(
+    db: Session,
+    user_id: int,
+) -> set[int]:
 
     rows = (
         db.query(
@@ -184,6 +183,7 @@ def get_connected_user_ids(db: Session, user_id: int):
     connected_ids = set()
 
     for row in rows:
+
         if row.user_one_id == user_id:
             if row.user_two_id != user_id:
                 connected_ids.add(row.user_two_id)
@@ -195,30 +195,46 @@ def get_connected_user_ids(db: Session, user_id: int):
     return connected_ids
 
 
-def get_connected_count(db: Session, user_id: int) -> int:
-    return len(get_connected_user_ids(db, user_id))
+def get_connected_count(
+    db: Session,
+    user_id: int,
+) -> int:
+
+    return len(
+        get_connected_user_ids(db, user_id)
+    )
 
 
 # =========================================================
 # FOLLOWERS / FOLLOWING
 # =========================================================
 
-def get_followers_count(db: Session, user_id: int) -> int:
+def get_followers_count(
+    db: Session,
+    user_id: int,
+) -> int:
 
     count = (
         db.query(func.count(UserFollow.id))
-        .filter(UserFollow.following_id == user_id)
+        .filter(
+            UserFollow.following_id == user_id
+        )
         .scalar()
     )
 
     return int(count or 0)
 
 
-def get_following_count(db: Session, user_id: int) -> int:
+def get_following_count(
+    db: Session,
+    user_id: int,
+) -> int:
 
     count = (
         db.query(func.count(UserFollow.id))
-        .filter(UserFollow.follower_id == user_id)
+        .filter(
+            UserFollow.follower_id == user_id
+        )
         .scalar()
     )
 
@@ -229,11 +245,16 @@ def get_following_count(db: Session, user_id: int) -> int:
 # USER POSTS
 # =========================================================
 
-def get_user_posts(db: Session, user_id: int):
+def get_user_posts(
+    db: Session,
+    user_id: int,
+):
 
     return (
         db.query(Post)
-        .filter(Post.user_id == user_id)
+        .filter(
+            Post.user_id == user_id
+        )
         .order_by(
             Post.created_at.desc(),
             Post.id.desc(),
@@ -242,22 +263,44 @@ def get_user_posts(db: Session, user_id: int):
     )
 
 
-def get_user_reel_video_counts(db: Session, user_id: int):
+# =========================================================
+# REEL / VIDEO COUNTS
+# =========================================================
 
-    base_query = db.query(Reel.id).filter(
-        Reel.user_id == user_id,
-        Reel.status.notin_(["deleting", "deleted"]),
-        Reel.visibility.notin_(["deleting", "deleted"]),
+def get_user_reel_video_counts(
+    db: Session,
+    user_id: int,
+):
+
+    base_query = (
+        db.query(Reel.id)
+        .filter(
+            Reel.user_id == user_id,
+            Reel.status.notin_([
+                "deleting",
+                "deleted",
+            ]),
+            Reel.visibility.notin_([
+                "deleting",
+                "deleted",
+            ]),
+        )
     )
 
-    reels_count = base_query.filter(
-        Reel.duration < 150
-    ).count()
+    reels_count = (
+        base_query
+        .filter(Reel.duration < 150)
+        .count()
+    )
 
-    videos_count = base_query.filter(
-        Reel.duration >= 150,
-        Reel.duration <= 600
-    ).count()
+    videos_count = (
+        base_query
+        .filter(
+            Reel.duration >= 150,
+            Reel.duration <= 600,
+        )
+        .count()
+    )
 
     return reels_count, videos_count
 
@@ -273,13 +316,61 @@ def serialize_post(post):
         "content": getattr(post, "content", None) or "",
         "media_url": getattr(post, "media_url", None) or "",
         "media_type": getattr(post, "media_type", None) or "",
-        "views": int(getattr(post, "views", 0) or 0),
+        "views": int(
+            getattr(post, "views", 0) or 0
+        ),
         "created_at": (
             post.created_at.isoformat()
             if getattr(post, "created_at", None)
             else None
         ),
     }
+
+
+# =========================================================
+# AI SPIRIT AVAILABILITY
+# =========================================================
+
+def check_ai_spirit_availability(
+    db: Session,
+    current_user: User,
+    target_user: User,
+    connected: bool,
+) -> bool:
+
+    # Never expose AI Spirit to disconnected users.
+    if current_user.id == target_user.id:
+        return False
+
+    if not connected:
+        return False
+
+    # Check whether owner has an enabled AI Spirit.
+    spirit = (
+        db.query(AiSpirit)
+        .filter(
+            AiSpirit.owner_id == target_user.id,
+            AiSpirit.enabled.is_(True),
+        )
+        .first()
+    )
+
+    if spirit is None:
+        return False
+
+    # Check owner's consent for connected users.
+    consent = (
+        db.query(AiSpiritConsent)
+        .filter(
+            AiSpiritConsent.owner_id == target_user.id,
+            AiSpiritConsent.learning_enabled.is_(True),
+            AiSpiritConsent.allow_connected_users.is_(True),
+            AiSpiritConsent.revoked_at.is_(None),
+        )
+        .first()
+    )
+
+    return consent is not None
 
 
 # =========================================================
@@ -293,44 +384,65 @@ def build_profile_response(
     is_self: bool,
 ):
 
+    # Connection status.
     connected = is_connected(
         db=db,
         user_one_id=current_user.id,
         user_two_id=target_user.id,
     )
 
+    # AI Spirit availability.
+    ai_spirit_available = check_ai_spirit_availability(
+        db=db,
+        current_user=current_user,
+        target_user=target_user,
+        connected=connected,
+    )
+
+    # Followers.
     followers_count = get_followers_count(
         db,
         target_user.id,
     )
 
+    # Following.
     following_count = get_following_count(
         db,
         target_user.id,
     )
 
+    # Connections.
     connected_count = get_connected_count(
         db,
         target_user.id,
     )
 
+    # Posts.
     posts = get_user_posts(
         db,
         target_user.id,
     )
 
+    # Reels and videos.
     reels_count, videos_count = get_user_reel_video_counts(
         db,
         target_user.id,
     )
 
-    total_posts_count = len(posts) + reels_count + videos_count
+    # Total content count.
+    total_posts_count = (
+        len(posts)
+        + reels_count
+        + videos_count
+    )
 
+    # Serialize posts.
     content = [
         serialize_post(post)
         for post in posts
     ]
 
+    # Final response.
     return {
         "success": True,
 
@@ -347,6 +459,8 @@ def build_profile_response(
             "is_private": bool(target_user.is_private),
         },
 
+        "ai_spirit_available": ai_spirit_available,
+
         "relationship": {
             "is_self": is_self,
             "is_connected": connected,
@@ -357,6 +471,8 @@ def build_profile_response(
             "connected": connected_count,
             "following": following_count,
             "posts": total_posts_count,
+            "reels": reels_count,
+            "videos": videos_count,
         },
 
         "content": content,
@@ -442,6 +558,8 @@ async def update_my_profile(
     except Exception:
         db.rollback()
 
+        logger.exception("Profile update failed")
+
         raise HTTPException(
             status_code=500,
             detail="Unable to update profile.",
@@ -498,6 +616,8 @@ async def update_my_privacy(
     except Exception:
         db.rollback()
 
+        logger.exception("Privacy update failed")
+
         raise HTTPException(
             status_code=500,
             detail="Unable to update privacy settings",
@@ -510,9 +630,8 @@ async def update_my_privacy(
     }
 
 
-
 # =========================================================
-# REEL PREFERENCES
+# GET REEL PREFERENCES
 # =========================================================
 
 @router.get("/me/reel-preferences")
@@ -520,6 +639,7 @@ async def get_reel_preferences(
     request: Request,
     db: Session = Depends(get_db),
 ):
+
     user = await get_current_user_from_request(
         request=request,
         db=db,
@@ -538,12 +658,17 @@ async def get_reel_preferences(
     }
 
 
+# =========================================================
+# UPDATE REEL PREFERENCES
+# =========================================================
+
 @router.patch("/me/reel-preferences")
 async def update_reel_preferences(
     body: ReelPreferencesBody,
     request: Request,
     db: Session = Depends(get_db),
 ):
+
     user = await get_current_user_from_request(
         request=request,
         db=db,
@@ -565,6 +690,7 @@ async def update_reel_preferences(
         )
 
     try:
+
         if body.hide_reel_counts is not None:
             user.hide_reel_counts = body.hide_reel_counts
 
@@ -577,13 +703,24 @@ async def update_reel_preferences(
 
     except Exception:
         db.rollback()
+
+        logger.exception("Reel preferences update failed")
+
         raise HTTPException(
             status_code=500,
             detail="Unable to update Reel preferences",
         )
-    # Clear all Reel feed caches so every viewer gets updated creator preferences
-    from .reels import invalidate_feed_cache
-    await invalidate_feed_cache()
+
+    # Invalidate feed caches.
+    try:
+        from .reels import invalidate_feed_cache
+
+        await invalidate_feed_cache()
+
+    except Exception:
+        logger.exception(
+            "Unable to invalidate Reel feed cache"
+        )
 
     return {
         "success": True,
@@ -592,10 +729,10 @@ async def update_reel_preferences(
         "message": "Reel preferences updated successfully",
     }
 
-# =========================================================
-# UPLOAD PROFILE PHOTO (CLOUDINARY)
-# =========================================================
 
+# =========================================================
+# UPLOAD PROFILE PHOTO (UPLOADTHING)
+# =========================================================
 
 @router.post("/me/photo")
 async def upload_profile_photo(
@@ -603,6 +740,7 @@ async def upload_profile_photo(
     photo: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
+
     current_user = await get_current_user_from_request(
         request=request,
         db=db,
@@ -614,7 +752,9 @@ async def upload_profile_photo(
             detail="Authentication required",
         )
 
-    content_type = (photo.content_type or "").lower()
+    content_type = (
+        photo.content_type or ""
+    ).lower()
 
     if content_type not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(
@@ -652,16 +792,20 @@ async def upload_profile_photo(
 
     temp_path = None
     file_key = None
+    database_saved = False
 
     try:
+
+        # Create temporary file.
         with tempfile.NamedTemporaryFile(
             delete=False,
             suffix=extension,
         ) as temp_file:
+
             temp_path = temp_file.name
             temp_file.write(file_data)
 
-        # Upload to UploadThing
+        # Upload to UploadThing.
         result = await upload_media(
             temp_path,
             filename,
@@ -676,17 +820,21 @@ async def upload_profile_photo(
                 "UploadThing did not return photo URL or file key"
             )
 
-        # Save UploadThing URL in database
+        # Update database.
         current_user.profile_photo = photo_url
 
         db.add(current_user)
         db.commit()
+
+        database_saved = True
+
         db.refresh(current_user)
 
         return {
             "success": True,
             "message": "Profile photo updated successfully",
             "profile_photo": current_user.profile_photo,
+
             "user": {
                 "id": current_user.id,
                 "user_id": current_user.user_id,
@@ -698,20 +846,26 @@ async def upload_profile_photo(
         }
 
     except HTTPException:
+
         db.rollback()
-        if file_key:
-            await delete_media(file_key)
         raise
 
-    except Exception as error:
-        db.rollback()
+    except Exception:
 
-        if file_key:
-            await delete_media(file_key)
+        db.rollback()
 
         logger.exception(
             "UploadThing profile photo upload failed"
         )
+
+        # Delete uploaded file only if DB save did not succeed.
+        if file_key and not database_saved:
+            try:
+                await delete_media(file_key)
+            except Exception:
+                logger.exception(
+                    "Failed to cleanup uploaded profile photo"
+                )
 
         raise HTTPException(
             status_code=500,
@@ -719,11 +873,14 @@ async def upload_profile_photo(
         )
 
     finally:
+
         if temp_path and os.path.exists(temp_path):
             try:
                 os.remove(temp_path)
             except OSError:
-                pass
+                logger.warning(
+                    "Unable to remove temporary profile photo"
+                )
 
         await photo.close()
 
@@ -739,7 +896,7 @@ async def get_profile(
     db: Session = Depends(get_db),
 ):
 
-    # AUTH
+    # Authenticate.
     current_user = await get_current_user_from_request(
         request=request,
         db=db,
@@ -751,10 +908,12 @@ async def get_profile(
             detail="Authentication required",
         )
 
-    # FIND USER
+    # Find target user.
     target_user = (
         db.query(User)
-        .filter(User.user_id == user_id)
+        .filter(
+            User.user_id == user_id
+        )
         .first()
     )
 
@@ -764,15 +923,18 @@ async def get_profile(
             detail="User not found",
         )
 
-    # SELF
-    is_self = current_user.id == target_user.id
+    # Check whether the profile belongs to current user.
+    is_self = (
+        current_user.id == target_user.id
+    )
 
-    # PRIVATE ACCOUNT ACCESS CHECK
+    # Check private account permissions.
     if not can_view_user_content(
         db=db,
         current_user=current_user,
         target_user=target_user,
     ):
+
         raise HTTPException(
             status_code=403,
             detail=(
@@ -781,7 +943,7 @@ async def get_profile(
             ),
         )
 
-    # RESPONSE
+    # Build profile response.
     return build_profile_response(
         db=db,
         current_user=current_user,
