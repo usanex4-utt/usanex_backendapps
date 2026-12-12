@@ -2228,7 +2228,7 @@ def get_reel_download_status(
 # =========================================================
 
 @router.post("/{reel_id}/share")
-def share_reel(
+async def share_reel(
     reel_id: int,
     payload: ShareRequest,
     db: Session = Depends(get_db),
@@ -2250,6 +2250,10 @@ def share_reel(
         event_type="share", shared=True,
     )
     db.commit()
+
+    # The feed response is cached for up to 30 seconds. Clear cached feeds
+    # so other viewers receive the updated database share_count immediately.
+    await invalidate_feed_cache()
 
     return {
         "success": True,
