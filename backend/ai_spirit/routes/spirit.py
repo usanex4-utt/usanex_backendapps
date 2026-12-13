@@ -30,6 +30,9 @@ from backend.ai_spirit.services.learning import learn_own_messages
 from backend.ai_spirit.services.memory import retrieve_memories
 from backend.ai_spirit.services.generator import AiSpiritGenerator
 
+import logging
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/ai-spirit", tags=["AI Spirit"])
 
@@ -529,6 +532,7 @@ async def chat_with_spirit(
             message=body.message,
         )
     except Exception:
+        logger.exception("AI SPIRIT GEMINI GENERATION FAILED")
         db.rollback()
         raise HTTPException(
             status_code=502,
