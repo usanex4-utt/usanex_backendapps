@@ -1329,6 +1329,7 @@ async def upload_moment(
     ] = Form("connections"),
     moment_scope: Literal["normal"] = Form("normal"),
     selected_user_ids: list[str] = Form(default=[]),
+    metadata: str = Form("{}"),
     db: Session = Depends(get_db),
 ):
 
@@ -1349,6 +1350,13 @@ async def upload_moment(
                 status_code=400,
                 detail="Caption exceeds 2000 chars",
             )
+
+        try:
+            moment_metadata = json.loads(metadata or "{}")
+            if not isinstance(moment_metadata, dict):
+                raise ValueError("metadata must be an object")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raise HTTPException(status_code=400, detail="Invalid moment metadata")
 
         data = await file.read(MAX_MEDIA + 1)
 
@@ -1397,6 +1405,7 @@ async def upload_moment(
                         audience,
                         moment_scope,
                         moderation_status,
+                        metadata,
                         created_at,
                         expires_at
                     )
@@ -1408,6 +1417,7 @@ async def upload_moment(
                     :a,
                     'normal',
                     'active',
+                    CAST(:meta AS jsonb),
                     NOW(),
                     NOW() + INTERVAL '24 hours'
                 )
@@ -1419,6 +1429,7 @@ async def upload_moment(
                 "c": caption.strip(),
                 "m": media_url,
                 "a": audience,
+                "meta": json.dumps(moment_metadata),
             },
         ).mappings().first()
 
