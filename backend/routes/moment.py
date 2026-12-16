@@ -1040,13 +1040,57 @@ def diag(db: Session = Depends(get_db)):
             """)
         ).scalars().all()
 
+        comment_columns = db.execute(
+            text("""
+                SELECT
+                    column_name,
+                    data_type,
+                    is_nullable,
+                    column_default
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'nex_moment_comments'
+                ORDER BY ordinal_position
+            """)
+        ).mappings().all()
+
+        required_comment_columns = {
+            "id",
+            "moment_id",
+            "user_id",
+            "content",
+            "parent_comment_id",
+            "is_deleted",
+            "created_at",
+            "updated_at",
+        }
+        actual_comment_columns = {
+            column["column_name"]
+            for column in comment_columns
+        }
+
         return {
             "success": True,
             "tables": tables,
             "functions": functions,
+            "comment_columns": [
+                dict(column)
+                for column in comment_columns
+            ],
+            "comment_schema_ok": (
+                required_comment_columns.issubset(
+                    actual_comment_columns
+                )
+            ),
+            "missing_comment_columns": sorted(
+                required_comment_columns - actual_comment_columns
+            ),
             "ready": (
                 "nex_moments" in tables
                 and len(functions) == 2
+                and required_comment_columns.issubset(
+                    actual_comment_columns
+                )
             ),
         }
 
