@@ -2797,10 +2797,11 @@ async def add_reaction(
         db.execute(
             text("""
                 INSERT INTO nex_moment_reactions
-                    (moment_id, user_id, reaction)
-                VALUES (:m, :u, :r)
+                    (moment_id, user_id, reaction_type, reaction)
+                VALUES (:m, :u, :r, :r)
                 ON CONFLICT (moment_id, user_id)
                 DO UPDATE SET
+                    reaction_type = EXCLUDED.reaction_type,
                     reaction = EXCLUDED.reaction,
                     created_at = CASE
                         WHEN nex_moment_reactions.reaction IS DISTINCT FROM EXCLUDED.reaction
