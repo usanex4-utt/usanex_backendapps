@@ -1030,7 +1030,7 @@ def diag(db: Session = Depends(get_db)):
 
         functions = db.execute(
             text("""
-                SELECT routine_name
+                SELECT DISTINCT routine_name
                 FROM information_schema.routines
                 WHERE routine_schema = 'public'
                   AND routine_name IN (
@@ -1069,10 +1069,43 @@ def diag(db: Session = Depends(get_db)):
             for column in comment_columns
         }
 
+        comment_indexes = db.execute(
+            text("""
+                SELECT indexname, indexdef
+                FROM pg_indexes
+                WHERE schemaname = 'public'
+                  AND tablename = 'nex_moment_comments'
+                ORDER BY indexname
+            """)
+        ).mappings().all()
+
+        comment_constraints = db.execute(
+            text("""
+                SELECT
+                    con.conname AS constraint_name,
+                    con.contype AS constraint_type,
+                    pg_get_constraintdef(con.oid) AS definition
+                FROM pg_constraint con
+                JOIN pg_class tbl ON tbl.oid = con.conrelid
+                JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+                WHERE ns.nspname = 'public'
+                  AND tbl.relname = 'nex_moment_comments'
+                ORDER BY con.conname
+            """)
+        ).mappings().all()
+
         return {
             "success": True,
             "tables": tables,
             "functions": functions,
+            "comment_indexes": [
+                dict(index)
+                for index in comment_indexes
+            ],
+            "comment_constraints": [
+                dict(constraint)
+                for constraint in comment_constraints
+            ],
             "comment_columns": [
                 dict(column)
                 for column in comment_columns
@@ -1087,7 +1120,7 @@ def diag(db: Session = Depends(get_db)):
             ),
             "ready": (
                 "nex_moments" in tables
-                and len(functions) == 2
+                and {"can_view_normal_moment", "can_view_couple_moment"}.issubset(set(functions))
                 and required_comment_columns.issubset(
                     actual_comment_columns
                 )
