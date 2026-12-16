@@ -591,6 +591,7 @@ def _serialize_moment(
                     SELECT COUNT(*)
                     FROM nex_moment_views
                     WHERE moment_id = :m
+                      AND viewer_user_id <> :owner
                 ) AS views,
 
                 (
@@ -618,12 +619,14 @@ def _serialize_moment(
                     FROM nex_moment_views
                     WHERE moment_id = :m
                       AND viewer_user_id = :v
+                      AND :v <> :owner
                     LIMIT 1
                 ) AS viewed
         """),
         {
             "m": moment_id,
             "v": viewer,
+            "owner": row["user_id"],
         },
     ).mappings().first()
 
@@ -703,6 +706,7 @@ def _serialize_moments_bulk(db: Session, rows, viewer):
                     SELECT COUNT(*)
                     FROM nex_moment_views v
                     WHERE v.moment_id = m.id
+                      AND v.viewer_user_id <> m.user_id
                 ) AS views,
 
                 (
@@ -2613,6 +2617,10 @@ async def mark_viewed(
             detail="Not found",
         )
 
+    # The owner opening their own status is not a viewer.
+    if row["user_id"] == user.user_id:
+        return {"success": True, "self_view": True}
+
     if not _can_view(
         db,
         moment_id,
@@ -2748,10 +2756,15 @@ async def viewers(
               ON u.user_id = v.viewer_user_id
 
             WHERE v.moment_id = :m
+              AND v.viewer_user_id <> :owner_user_id
 
             ORDER BY v.viewed_at DESC
         """),
-        {"m": moment_id},
+        {
+            "m": moment_id,
+            "viewer_user_id": user.user_id,
+            "owner_user_id": row["user_id"],
+        },
     ).mappings().all()
 
     return {
@@ -2807,8 +2820,9 @@ async def views_count(
             SELECT COUNT(*)
             FROM nex_moment_views
             WHERE moment_id = :m
+              AND viewer_user_id <> :owner_user_id
         """),
-        {"m": moment_id},
+        {"m": moment_id, "owner_user_id": row["user_id"]},
     ).scalar() or 0
 
     return {
