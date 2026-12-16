@@ -2988,6 +2988,12 @@ async def list_reactions(
             detail="Not allowed",
         )
 
+    if row["user_id"] != user.user_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the status owner can view the reaction list",
+        )
+
     rows = db.execute(
         text("""
             SELECT
