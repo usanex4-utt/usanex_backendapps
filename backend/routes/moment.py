@@ -2716,7 +2716,16 @@ async def viewers(
                 u.name,
                 u.username,
                 u.profile_photo,
-                v.viewed_at
+                v.viewed_at,
+                EXISTS (
+                    SELECT 1
+                    FROM nex_moments active_m
+                    WHERE active_m.user_id = v.viewer_user_id
+                      AND active_m.moment_scope = 'normal'
+                      AND active_m.deleted_at IS NULL
+                      AND active_m.archived_at IS NULL
+                      AND active_m.expires_at > NOW()
+                ) AS has_active_status
 
             FROM nex_moment_views v
 
