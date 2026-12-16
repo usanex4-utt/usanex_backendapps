@@ -125,6 +125,16 @@ _DDL = [
     "ALTER TABLE nex_moment_reactions ADD COLUMN IF NOT EXISTS moment_id BIGINT",
     "ALTER TABLE nex_moment_reactions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
     "CREATE INDEX IF NOT EXISTS ix_nex_moment_reactions_m ON nex_moment_reactions(moment_id)",
+    # Existing installations may have been created before the per-user unique
+    # key existed. Keep the newest row, then enforce one reaction per user/status.
+    """
+    DELETE FROM nex_moment_reactions older
+    USING nex_moment_reactions newer
+    WHERE older.moment_id = newer.moment_id
+      AND older.user_id = newer.user_id
+      AND older.id < newer.id
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_nex_moment_reactions_moment_user ON nex_moment_reactions(moment_id, user_id)",
 
     # ── comments ─────────────────────────────────────────
     """
