@@ -2782,6 +2782,14 @@ async def add_reaction(
             and previous_reaction != "❤️"
             and row["user_id"] != user.user_id
         )
+        notifications_enabled = db.execute(
+            text("""
+                SELECT notifications_enabled
+                FROM nex_moment_settings
+                WHERE user_id = :u
+            """),
+            {"u": row["user_id"]},
+        ).scalar() is not False
 
         db.execute(
             text("""
@@ -2800,7 +2808,7 @@ async def add_reaction(
             {"m": moment_id, "u": user.user_id, "r": payload.reaction},
         )
 
-        if is_new_like:
+        if is_new_like and notifications_enabled:
             _notify(
                 db,
                 row["user_id"],
@@ -2812,7 +2820,7 @@ async def add_reaction(
 
         db.commit()
 
-        if is_new_like:
+        if is_new_like and notifications_enabled:
             try:
                 recipient_pk = db.execute(
                     text("SELECT id FROM public.users WHERE user_id = :u"),
