@@ -2057,6 +2057,7 @@ async def moment_notifications(
         "notifications": [
             {
                 **dict(row),
+                "moment_media_url": _signed(row["moment_media_url"]) if row["moment_media_url"] else None,
                 "created_at": (
                     row["created_at"].isoformat()
                     if row["created_at"]
