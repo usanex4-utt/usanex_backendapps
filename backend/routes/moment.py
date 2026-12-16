@@ -2857,11 +2857,32 @@ async def add_reaction(
         # Reaction changes count and my_reaction in serialized moments.
         await _invalidate_author_cache(row["user_id"])
 
+        saved_reaction = db.execute(
+            text("""
+                SELECT id, moment_id, user_id, reaction, created_at
+                FROM nex_moment_reactions
+                WHERE moment_id = :m AND user_id = :u
+            """),
+            {"m": moment_id, "u": user.user_id},
+        ).mappings().first()
+
+        reaction_count = db.execute(
+            text("""
+                SELECT COUNT(*)
+                FROM nex_moment_reactions
+                WHERE moment_id = :m
+            """),
+            {"m": moment_id},
+        ).scalar() or 0
+
         return {
             "success": True,
             "reaction": payload.reaction,
             "liked": payload.reaction == "❤️",
             "notification_created": is_new_like,
+            "reaction_count": int(reaction_count),
+            "my_reaction": saved_reaction["reaction"] if saved_reaction else None,
+            "reaction_record": dict(saved_reaction) if saved_reaction else None,
         }
 
     except Exception:
