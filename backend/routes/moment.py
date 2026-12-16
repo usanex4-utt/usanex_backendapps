@@ -3180,6 +3180,13 @@ async def list_comments(
             detail="Not allowed",
         )
 
+    # Comment content and commenter identities are private to the Moment owner.
+    if row["user_id"] != user.user_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the status owner can view comments",
+        )
+
     rows = db.execute(
         text("""
             SELECT
