@@ -2993,6 +2993,7 @@ async def list_reactions(
             SELECT
                 r.user_id,
                 r.reaction,
+                r.created_at,
                 u.name,
                 u.username,
                 u.profile_photo
@@ -3030,8 +3031,15 @@ async def list_reactions(
         "counts": counts,
         "my_reaction": my_reaction,
         "reactions": [
-            dict(row)
-            for row in rows
+            {
+                **dict(reaction_row),
+                "created_at": (
+                    reaction_row["created_at"].isoformat()
+                    if reaction_row["created_at"]
+                    else None
+                ),
+            }
+            for reaction_row in rows
         ],
     }
 
