@@ -478,46 +478,49 @@ def _notify(
     kind,
     msg,
 ):
+    # Use a savepoint: a notification-table/schema error must never poison
+    # the main transaction that is saving the actual reaction.
     try:
-        if actor == recipient:
-            return
+        with db.begin_nested():
+            if actor == recipient:
+                return
 
-        pref = db.execute(
-            text("""
-                SELECT notifications_enabled
-                FROM nex_moment_settings
-                WHERE user_id = :u
-            """),
-            {"u": recipient},
-        ).scalar()
+            pref = db.execute(
+                text("""
+                    SELECT notifications_enabled
+                    FROM nex_moment_settings
+                    WHERE user_id = :u
+                """),
+                {"u": recipient},
+            ).scalar()
 
-        if pref is False:
-            return
+            if pref is False:
+                return
 
-        db.execute(
-            text("""
-                INSERT INTO nex_moment_notifications
-                    (
-                        recipient_user_id,
-                        actor_user_id,
-                        moment_id,
-                        notification_type,
-                        message
-                    )
-                VALUES (:r, :a, :m, :k, :msg)
-            """),
-            {
-                "r": recipient,
-                "a": actor,
-                "m": moment_id,
-                "k": kind,
-                "msg": msg,
-            },
-        )
+            db.execute(
+                text("""
+                    INSERT INTO nex_moment_notifications
+                        (
+                            recipient_user_id,
+                            actor_user_id,
+                            moment_id,
+                            notification_type,
+                            message
+                        )
+                    VALUES (:r, :a, :m, :k, :msg)
+                """),
+                {
+                    "r": recipient,
+                    "a": actor,
+                    "m": moment_id,
+                    "k": kind,
+                    "msg": msg,
+                },
+            )
 
     except Exception:
         logger.warning(
-            "Moment notification failed",
+            "Moment notification failed; reaction transaction preserved",
             exc_info=True,
         )
 
