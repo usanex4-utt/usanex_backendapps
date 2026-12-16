@@ -125,7 +125,6 @@ _DDL = [
     "ALTER TABLE nex_moment_reactions ADD COLUMN IF NOT EXISTS moment_id BIGINT",
     "ALTER TABLE nex_moment_reactions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
     "CREATE INDEX IF NOT EXISTS ix_nex_moment_reactions_m ON nex_moment_reactions(moment_id)",
-    "CREATE UNIQUE INDEX IF NOT EXISTS ix_nex_moment_reactions_unique ON nex_moment_reactions(moment_id, user_id)",
 
     # ── comments ─────────────────────────────────────────
     """
