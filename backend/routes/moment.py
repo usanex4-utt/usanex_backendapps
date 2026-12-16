@@ -2725,7 +2725,22 @@ async def viewers(
                       AND active_m.deleted_at IS NULL
                       AND active_m.archived_at IS NULL
                       AND active_m.expires_at > NOW()
-                ) AS has_active_status
+                ) AS has_active_status,
+                EXISTS (
+                    SELECT 1
+                    FROM nex_moments unseen_m
+                    WHERE unseen_m.user_id = v.viewer_user_id
+                      AND unseen_m.moment_scope = 'normal'
+                      AND unseen_m.deleted_at IS NULL
+                      AND unseen_m.archived_at IS NULL
+                      AND unseen_m.expires_at > NOW()
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM nex_moment_views seen_v
+                          WHERE seen_v.moment_id = unseen_m.id
+                            AND seen_v.viewer_user_id = :viewer_user_id
+                      )
+                ) AS has_unseen_status
 
             FROM nex_moment_views v
 
