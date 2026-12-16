@@ -200,6 +200,12 @@ _DDL = [
     """,
     # 🚨 FIX: Purane table mein recipient_user_id column add karo
     "ALTER TABLE nex_moment_notifications ADD COLUMN IF NOT EXISTS recipient_user_id VARCHAR(30)",
+    "ALTER TABLE nex_moment_notifications ADD COLUMN IF NOT EXISTS actor_user_id VARCHAR(30)",
+    "ALTER TABLE nex_moment_notifications ADD COLUMN IF NOT EXISTS moment_id BIGINT",
+    "ALTER TABLE nex_moment_notifications ADD COLUMN IF NOT EXISTS notification_type VARCHAR(30)",
+    "ALTER TABLE nex_moment_notifications ADD COLUMN IF NOT EXISTS message TEXT",
+    "ALTER TABLE nex_moment_notifications ADD COLUMN IF NOT EXISTS is_read BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE nex_moment_notifications ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
     "CREATE INDEX IF NOT EXISTS ix_nex_moment_notif_r ON nex_moment_notifications(recipient_user_id, created_at DESC)",
 ]
 
