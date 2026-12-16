@@ -735,6 +735,7 @@ def _serialize_moments_bulk(db: Session, rows, viewer):
                     FROM nex_moment_views v
                     WHERE v.moment_id = m.id
                       AND v.viewer_user_id = :viewer
+                      AND m.user_id <> :viewer
                 ) AS viewed
 
             FROM nex_moments m
