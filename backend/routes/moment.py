@@ -2798,7 +2798,12 @@ async def add_reaction(
             text("""
                 INSERT INTO nex_moment_reactions
                     (moment_id, user_id, reaction_type, reaction)
-                VALUES (:m, :u, :r, :r)
+                VALUES (
+                    :m,
+                    :u,
+                    :reaction_type,
+                    :reaction_value
+                )
                 ON CONFLICT (moment_id, user_id)
                 DO UPDATE SET
                     reaction_type = EXCLUDED.reaction_type,
@@ -2809,7 +2814,12 @@ async def add_reaction(
                         ELSE nex_moment_reactions.created_at
                     END
             """),
-            {"m": moment_id, "u": user.user_id, "r": payload.reaction},
+            {
+                "m": moment_id,
+                "u": user.user_id,
+                "reaction_type": payload.reaction,
+                "reaction_value": payload.reaction,
+            },
         )
 
         if is_new_like and notifications_enabled:
