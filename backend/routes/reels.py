@@ -1333,17 +1333,16 @@ async def upload_reel(
         reel.media_processing_status = "pending"
 
         db.add(reel)
-        db.commit()
-        db_committed = True
-        db.refresh(reel)
-
+        db.flush()
         if moment_id:
             db.execute(text("""
                 UPDATE public.moment_reel_uploads
                 SET reel_id = :reel_id, status = 'uploaded'
                 WHERE user_id = :user_id AND moment_id = :moment_id
             """), {"reel_id": reel.id, "user_id": current_user.id, "moment_id": moment_id})
-            db.commit()
+        db.commit()
+        db_committed = True
+        db.refresh(reel)
 
         await invalidate_feed_cache()
 
