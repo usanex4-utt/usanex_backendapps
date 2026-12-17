@@ -27,7 +27,7 @@ from fastapi import (
 )
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session, aliased
-from sqlalchemy import func, case, and_, or_, exists
+from sqlalchemy import func, case, and_, or_, exists, text
 
 from ..core.redis_client import get_redis
 from ..database.database import get_db
@@ -1172,9 +1172,14 @@ async def upload_reel(
     hashtags: Optional[str] = Form(default=None),
     language: Optional[str] = Form(default=None),
     category: Optional[str] = Form(default=None),
+    moment_id: Optional[str] = Form(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    moment_id = (moment_id or "").strip() or None
+    if moment_id and len(moment_id) > 100:
+        raise HTTPException(status_code=400, detail="Invalid Moment ID")
+
     filename = video.filename or "video.mp4"
     extension = Path(filename).suffix.lower()
     content_type = (video.content_type or "").lower()
@@ -1197,8 +1202,57 @@ async def upload_reel(
     total_size = 0
     uploadthing_file_key = None
     db_committed = False
+    moment_claimed = False
 
     try:
+        if moment_id:
+            # A permanent, database-enforced one-Reel-per-Moment claim.
+            # The unique key also prevents simultaneous taps/devices from racing.
+            db.execute(text("""
+                CREATE TABLE IF NOT EXISTS public.moment_reel_uploads (
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    moment_id VARCHAR(100) NOT NULL,
+                    reel_id INTEGER NULL,
+                    status VARCHAR(20) NOT NULL DEFAULT 'uploading',
+                    created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT NOW(),
+                    CONSTRAINT uq_moment_reel_upload_user_moment UNIQUE (user_id, moment_id)
+                )
+            """))
+            moment_owner = db.execute(text("""
+                SELECT id, user_id, moment_type, media_url, deleted_at
+                FROM public.nex_moments
+                WHERE id::text = :moment_id
+                LIMIT 1
+            """), {"moment_id": moment_id}).mappings().first()
+            if not moment_owner:
+                raise HTTPException(status_code=404, detail="Moment not found")
+            if str(moment_owner["user_id"]) != str(current_user.user_id):
+                raise HTTPException(status_code=403, detail="You can only convert your own Moment")
+            if str(moment_owner["moment_type"]).lower() != "video" or not moment_owner["media_url"]:
+                raise HTTPException(status_code=400, detail="Only video Moments can be added as a Reel")
+            if moment_owner["deleted_at"] is not None:
+                raise HTTPException(status_code=410, detail="Moment is no longer available")
+
+            claimed = db.execute(text("""
+                INSERT INTO public.moment_reel_uploads (user_id, moment_id, status)
+                VALUES (:user_id, :moment_id, 'uploading')
+                ON CONFLICT (user_id, moment_id) DO NOTHING
+                RETURNING id
+            """), {"user_id": current_user.id, "moment_id": moment_id}).scalar()
+            if not claimed:
+                existing_claim = db.execute(text("""
+                    SELECT reel_id, status FROM public.moment_reel_uploads
+                    WHERE user_id = :user_id AND moment_id = :moment_id
+                """), {"user_id": current_user.id, "moment_id": moment_id}).mappings().first()
+                db.rollback()
+                raise HTTPException(
+                    status_code=409,
+                    detail="This Moment has already been uploaded as a Reel" if existing_claim and existing_claim["reel_id"] else "This Moment is already being uploaded. Please wait."
+                )
+            db.commit()
+            moment_claimed = True
+
         suffix = extension if extension else ".mp4"
 
         with tempfile.NamedTemporaryFile(
@@ -1283,6 +1337,14 @@ async def upload_reel(
         db_committed = True
         db.refresh(reel)
 
+        if moment_id:
+            db.execute(text("""
+                UPDATE public.moment_reel_uploads
+                SET reel_id = :reel_id, status = 'uploaded'
+                WHERE user_id = :user_id AND moment_id = :moment_id
+            """), {"reel_id": reel.id, "user_id": current_user.id, "moment_id": moment_id})
+            db.commit()
+
         await invalidate_feed_cache()
 
         # Existing C++ media worker pipeline
@@ -1309,6 +1371,13 @@ async def upload_reel(
 
     except HTTPException:
         db.rollback()
+        if moment_claimed and not db_committed and moment_id:
+            try:
+                db.execute(text("DELETE FROM public.moment_reel_uploads WHERE user_id = :user_id AND moment_id = :moment_id AND reel_id IS NULL"), {"user_id": current_user.id, "moment_id": moment_id})
+                db.commit()
+            except Exception:
+                db.rollback()
+                logger.exception("Moment Reel upload claim cleanup failed")
 
         if uploadthing_file_key and not db_committed:
             try:
@@ -1326,6 +1395,13 @@ async def upload_reel(
         )
 
         db.rollback()
+        if moment_claimed and not db_committed and moment_id:
+            try:
+                db.execute(text("DELETE FROM public.moment_reel_uploads WHERE user_id = :user_id AND moment_id = :moment_id AND reel_id IS NULL"), {"user_id": current_user.id, "moment_id": moment_id})
+                db.commit()
+            except Exception:
+                db.rollback()
+                logger.exception("Moment Reel upload claim cleanup failed")
 
         if uploadthing_file_key and not db_committed:
             try:
