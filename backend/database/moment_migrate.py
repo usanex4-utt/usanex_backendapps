@@ -44,6 +44,19 @@ _DDL = [
     "ALTER TABLE nex_moments ADD COLUMN IF NOT EXISTS admin_hidden_at TIMESTAMPTZ",
     "ALTER TABLE nex_moments ADD COLUMN IF NOT EXISTS admin_hidden_by VARCHAR(30)",
 
+    # ── per-viewer hidden moments ─────────────────────────
+    """
+    CREATE TABLE IF NOT EXISTS nex_moment_hidden (
+        id BIGSERIAL PRIMARY KEY,
+        viewer_user_id VARCHAR(30) NOT NULL,
+        moment_id BIGINT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (viewer_user_id, moment_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_nex_moment_hidden_viewer ON nex_moment_hidden(viewer_user_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS ix_nex_moment_hidden_moment ON nex_moment_hidden(moment_id)",
+
     # ── indexes on core ──────────────────────────────────
     "CREATE INDEX IF NOT EXISTS ix_nex_moments_user     ON nex_moments(user_id)",
     "CREATE INDEX IF NOT EXISTS ix_nex_moments_created  ON nex_moments(created_at DESC)",
