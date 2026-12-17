@@ -200,6 +200,7 @@ _DDL = [
     """,
     # 🚨 FIX: Purane table mein recipient_user_id column add karo
     "ALTER TABLE nex_moment_notifications ADD COLUMN IF NOT EXISTS recipient_user_id VARCHAR(30)",
+    "ALTER TABLE nex_moment_notifications ADD COLUMN IF NOT EXISTS receiver_user_id VARCHAR(30)",
     "ALTER TABLE nex_moment_notifications ADD COLUMN IF NOT EXISTS actor_user_id VARCHAR(30)",
     "ALTER TABLE nex_moment_notifications ADD COLUMN IF NOT EXISTS moment_id BIGINT",
     "ALTER TABLE nex_moment_notifications ADD COLUMN IF NOT EXISTS notification_type VARCHAR(30)",
