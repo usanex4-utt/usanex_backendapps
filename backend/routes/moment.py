@@ -502,12 +502,13 @@ def _notify(
                     INSERT INTO nex_moment_notifications
                         (
                             recipient_user_id,
+                            receiver_user_id,
                             actor_user_id,
                             moment_id,
                             notification_type,
                             message
                         )
-                    VALUES (:r, :a, :m, :k, :msg)
+                    VALUES (:r, :r, :a, :m, :k, :msg)
                 """),
                 {
                     "r": recipient,
