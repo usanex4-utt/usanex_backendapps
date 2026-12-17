@@ -1740,6 +1740,10 @@ async def story_row(
                   AND archived_at IS NULL
                   AND deleted_at IS NULL
                   AND moderation_status = 'active'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM nex_moment_hidden h
+                    WHERE h.viewer_user_id = :v AND h.moment_id = nex_moments.id
+                  )
                   AND (
                     user_id = :v
                     OR (
