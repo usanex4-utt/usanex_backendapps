@@ -1663,6 +1663,10 @@ async def feed(
                   AND archived_at IS NULL
                   AND deleted_at IS NULL
                   AND moderation_status = 'active'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM nex_moment_hidden h
+                    WHERE h.viewer_user_id = :v AND h.moment_id = nex_moments.id
+                  )
                   AND (
                     user_id = :v
                     OR (
@@ -2085,6 +2089,108 @@ async def update_settings(
             status_code=500,
             detail="Settings update failed",
         )
+
+
+# =========================================================
+# HIDDEN MOMENTS
+# =========================================================
+
+@router.get("/hidden")
+async def hidden_moments(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = await get_authenticated_user(request, db)
+    try:
+        rows = db.execute(
+            text("""
+                SELECT m.*
+                FROM nex_moment_hidden h
+                JOIN nex_moments m ON m.id = h.moment_id
+                WHERE h.viewer_user_id = :u
+                  AND m.expires_at > NOW()
+                  AND m.deleted_at IS NULL
+                  AND m.archived_at IS NULL
+                  AND m.moderation_status = 'active'
+                ORDER BY h.created_at DESC
+            """),
+            {"u": user.user_id},
+        ).mappings().all()
+        return {
+            "success": True,
+            "moments": _serialize_moments_bulk(db, rows, user.user_id),
+        }
+    except Exception:
+        logger.exception("Hidden moments fetch failed")
+        raise HTTPException(status_code=500, detail="Unable to fetch hidden moments")
+
+
+@router.post("/{moment_id}/hide")
+async def hide_moment(
+    moment_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = await get_authenticated_user(request, db)
+    try:
+        moment = db.execute(
+            text("""
+                SELECT id, user_id
+                FROM nex_moments
+                WHERE id = :m
+                  AND expires_at > NOW()
+                  AND deleted_at IS NULL
+                  AND archived_at IS NULL
+                  AND moderation_status = 'active'
+            """),
+            {"m": moment_id},
+        ).mappings().first()
+        if not moment:
+            raise HTTPException(status_code=404, detail="Moment not found")
+        if str(moment["user_id"]) == str(user.user_id):
+            raise HTTPException(status_code=400, detail="You cannot hide your own moment")
+        db.execute(
+            text("""
+                INSERT INTO nex_moment_hidden (viewer_user_id, moment_id)
+                VALUES (:u, :m)
+                ON CONFLICT (viewer_user_id, moment_id) DO NOTHING
+            """),
+            {"u": user.user_id, "m": moment_id},
+        )
+        db.commit()
+        await _invalidate_viewer_cache(user.user_id)
+        return {"success": True, "hidden": True, "moment_id": moment_id}
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        logger.exception("Hide moment failed")
+        raise HTTPException(status_code=500, detail="Unable to hide moment")
+
+
+@router.delete("/{moment_id}/hide")
+async def unhide_moment(
+    moment_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = await get_authenticated_user(request, db)
+    try:
+        db.execute(
+            text("""
+                DELETE FROM nex_moment_hidden
+                WHERE viewer_user_id = :u AND moment_id = :m
+            """),
+            {"u": user.user_id, "m": moment_id},
+        )
+        db.commit()
+        await _invalidate_viewer_cache(user.user_id)
+        return {"success": True, "hidden": False, "moment_id": moment_id}
+    except Exception:
+        db.rollback()
+        logger.exception("Unhide moment failed")
+        raise HTTPException(status_code=500, detail="Unable to unhide moment")
 
 
 # =========================================================
