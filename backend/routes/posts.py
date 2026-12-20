@@ -1,0 +1,241 @@
+import json
+import logging
+import os
+import tempfile
+from typing import Optional
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from ..database.database import get_db
+from ..database.models import Post, PostMedia, PostLike, PostComment, User
+from ..services.uploadthing_service import upload_media
+from .auth import get_current_user_from_request
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/posts", tags=["posts"])
+
+MAX_MEDIA_ITEMS = 10
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+ALLOWED_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif", "video/mp4", "video/quicktime", "video/webm"}
+
+
+class PostCreateBody(BaseModel):
+    caption: Optional[str] = Field(default=None, max_length=5000)
+    media: list[dict] = Field(default_factory=list, max_length=MAX_MEDIA_ITEMS)
+    visibility: str = "public"
+
+
+class CommentBody(BaseModel):
+    content: str = Field(min_length=1, max_length=2000)
+    parent_id: Optional[int] = None
+
+
+def _require_user(user):
+    if user is None:
+        raise HTTPException(status_code=401, detail="Login required")
+    return user
+
+
+def _serialize(post, db, viewer_id):
+    media = db.query(PostMedia).filter(PostMedia.post_id == post.id).order_by(PostMedia.position.asc()).all()
+    like_count = db.query(PostLike).filter(PostLike.post_id == post.id).count()
+    comment_count = db.query(PostComment).filter(PostComment.post_id == post.id).count()
+    liked = db.query(PostLike.id).filter(PostLike.post_id == post.id, PostLike.user_id == viewer_id).first() is not None
+    owner = db.query(User).filter(User.id == post.user_id).first()
+    return {
+        "id": post.id,
+        "user_id": post.user_id,
+        "username": owner.username if owner else "",
+        "name": owner.name if owner else "",
+        "profile_photo": owner.profile_photo if owner else None,
+        "caption": post.content or "",
+        "content": post.content or "",
+        "media": [{"url": m.media_url, "type": m.media_type, "position": m.position} for m in media],
+        "media_url": media[0].media_url if media else (post.media_url or ""),
+        "media_type": post.media_type,
+        "visibility": post.visibility,
+        "like_count": like_count,
+        "comment_count": comment_count,
+        "is_liked": liked,
+        "created_at": post.created_at.isoformat() if post.created_at else None,
+    }
+
+
+@router.post("/upload")
+async def upload_post_media(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user_from_request),
+):
+    _require_user(current_user)
+    content_type = (file.content_type or "").lower()
+    if content_type not in ALLOWED_TYPES:
+        raise HTTPException(status_code=415, detail="Only supported image and video files are allowed")
+    suffix = os.path.splitext(file.filename or "")[1][:12] or ".bin"
+    temp_path = None
+    size = 0
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp:
+            temp_path = temp.name
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="Each media file must be 50 MB or smaller")
+                temp.write(chunk)
+        if size == 0:
+            raise HTTPException(status_code=400, detail="Empty media file")
+        result = await upload_media(temp_path, file.filename or f"post-{current_user.id}{suffix}", content_type)
+        return {"success": True, "url": result.get("url"), "file_key": result.get("fileKey"), "media_type": "video" if content_type.startswith("video/") else "image"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Post media upload failed")
+        raise HTTPException(status_code=502, detail="Media upload failed. Please try again.") from exc
+    finally:
+        await file.close()
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+@router.post("")
+async def create_post(
+    body: PostCreateBody,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = _require_user(await get_current_user_from_request(request=request, db=db))
+    if len(body.media) > MAX_MEDIA_ITEMS:
+        raise HTTPException(status_code=400, detail="A post can contain up to 10 photos/videos")
+    if not body.media and not (body.caption or "").strip():
+        raise HTTPException(status_code=400, detail="Add a photo, video or caption")
+    if body.visibility not in {"public", "private", "connections"}:
+        raise HTTPException(status_code=400, detail="Invalid post visibility")
+    for item in body.media:
+        if not item.get("url") or item.get("type") not in {"image", "video"}:
+            raise HTTPException(status_code=400, detail="Invalid media item")
+    post = Post(
+        user_id=user.id,
+        content=(body.caption or "").strip() or None,
+        media_url=body.media[0]["url"] if body.media else None,
+        media_type="carousel" if len(body.media) > 1 else (body.media[0]["type"] if body.media else "text"),
+        visibility=body.visibility,
+    )
+    db.add(post)
+    db.flush()
+    for index, item in enumerate(body.media):
+        db.add(PostMedia(
+            post_id=post.id,
+            media_url=item["url"],
+            media_type=item["type"],
+            file_key=item.get("file_key"),
+            position=index,
+        ))
+    db.commit()
+    db.refresh(post)
+    return {"success": True, "post": _serialize(post, db, user.id)}
+
+
+@router.get("/feed")
+async def posts_feed(
+    request: Request,
+    limit: int = 30,
+    offset: int = 0,
+    db: Session = Depends(get_db),
+):
+    user = _require_user(await get_current_user_from_request(request=request, db=db))
+    limit = max(1, min(limit, 50))
+    rows = (
+        db.query(Post)
+        .join(User, User.id == Post.user_id)
+        .filter((Post.visibility == "public") | (Post.user_id == user.id))
+        .order_by(Post.created_at.desc(), Post.id.desc())
+        .offset(max(0, offset))
+        .limit(limit)
+        .all()
+    )
+    return {"success": True, "posts": [_serialize(p, db, user.id) for p in rows]}
+
+
+@router.get("/user/{user_id}")
+async def user_posts(
+    user_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    viewer = _require_user(await get_current_user_from_request(request=request, db=db))
+    owner = db.query(User).filter(User.id == user_id).first()
+    if owner is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    if owner.is_private and owner.id != viewer.id:
+        from ..routes.profile import is_connected
+        if not is_connected(db, viewer.id, owner.id):
+            raise HTTPException(status_code=403, detail="This account is private")
+    rows = db.query(Post).filter(Post.user_id == owner.id).order_by(Post.created_at.desc(), Post.id.desc()).all()
+    return {"success": True, "posts": [_serialize(p, db, viewer.id) for p in rows]}
+
+
+@router.post("/{post_id}/like")
+async def toggle_post_like(post_id: int, request: Request, db: Session = Depends(get_db)):
+    user = _require_user(await get_current_user_from_request(request=request, db=db))
+    post = db.query(Post).filter(Post.id == post_id).first()
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found")
+    existing = db.query(PostLike).filter(PostLike.post_id == post_id, PostLike.user_id == user.id).first()
+    if existing:
+        db.delete(existing)
+        liked = False
+    else:
+        db.add(PostLike(post_id=post_id, user_id=user.id))
+        liked = True
+    db.commit()
+    count = db.query(PostLike).filter(PostLike.post_id == post_id).count()
+    return {"success": True, "is_liked": liked, "like_count": count}
+
+
+@router.get("/{post_id}/comments")
+async def get_post_comments(post_id: int, request: Request, db: Session = Depends(get_db)):
+    user = _require_user(await get_current_user_from_request(request=request, db=db))
+    if not db.query(Post.id).filter(Post.id == post_id).first():
+        raise HTTPException(status_code=404, detail="Post not found")
+    rows = db.query(PostComment).filter(PostComment.post_id == post_id).order_by(PostComment.created_at.asc()).limit(300).all()
+    result = []
+    for row in rows:
+        author = db.query(User).filter(User.id == row.user_id).first()
+        result.append({"id": row.id, "post_id": row.post_id, "user_id": row.user_id, "username": author.username if author else "", "name": author.name if author else "", "profile_photo": author.profile_photo if author else None, "parent_id": row.parent_id, "content": row.content, "created_at": row.created_at.isoformat() if row.created_at else None})
+    return {"success": True, "comments": result}
+
+
+@router.post("/{post_id}/comments")
+async def add_post_comment(post_id: int, body: CommentBody, request: Request, db: Session = Depends(get_db)):
+    user = _require_user(await get_current_user_from_request(request=request, db=db))
+    post = db.query(Post).filter(Post.id == post_id).first()
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found")
+    content = body.content.strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="Comment cannot be empty")
+    if body.parent_id and not db.query(PostComment.id).filter(PostComment.id == body.parent_id, PostComment.post_id == post_id).first():
+        raise HTTPException(status_code=404, detail="Parent comment not found")
+    comment = PostComment(post_id=post_id, user_id=user.id, parent_id=body.parent_id, content=content)
+    db.add(comment)
+    db.commit()
+    db.refresh(comment)
+    return {"success": True, "comment": {"id": comment.id, "post_id": post_id, "user_id": user.id, "parent_id": comment.parent_id, "content": comment.content, "created_at": comment.created_at.isoformat()}}
+
+
+@router.delete("/{post_id}")
+async def delete_post(post_id: int, request: Request, db: Session = Depends(get_db)):
+    user = _require_user(await get_current_user_from_request(request=request, db=db))
+    post = db.query(Post).filter(Post.id == post_id, Post.user_id == user.id).first()
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found")
+    db.query(PostMedia).filter(PostMedia.post_id == post_id).delete(synchronize_session=False)
+    db.query(PostLike).filter(PostLike.post_id == post_id).delete(synchronize_session=False)
+    db.query(PostComment).filter(PostComment.post_id == post_id).delete(synchronize_session=False)
+    db.delete(post)
+    db.commit()
+    return {"success": True, "deleted": True}
