@@ -45,6 +45,7 @@ from sqlalchemy.orm import Session
 from ..database.database import SessionLocal
 from ..database.models import (
     ChatMessage,
+    ChatPinnedMessage,
     User,
     UserConnection,
     UserSession,
@@ -345,6 +346,7 @@ def serialize_message(msg: ChatMessage) -> dict:
         "is_delivered": bool(msg.is_delivered),
         "is_deleted": bool(msg.is_deleted),
         "is_edited": bool(msg.is_edited),
+        "is_pinned": bool(getattr(msg, "is_pinned", False)),
         "created_at": (
             msg.created_at.isoformat() if msg.created_at else None
         ),
@@ -633,6 +635,22 @@ async def get_chat(
 
     require_connected(db, current_user.id, chat_user.id)
 
+    pinned_ids = {
+        row.message_id
+        for row in (
+            db.query(ChatPinnedMessage.message_id)
+            .join(ChatMessage, ChatMessage.id == ChatPinnedMessage.message_id)
+            .filter(
+                ChatMessage.is_deleted == 0,
+                or_(
+                    and_(ChatMessage.sender_id == current_user.id, ChatMessage.receiver_id == chat_user.id),
+                    and_(ChatMessage.sender_id == chat_user.id, ChatMessage.receiver_id == current_user.id),
+                ),
+            )
+            .all()
+        )
+    }
+
     # ---------------------------------------------
     # Cache fast path (only for the most-recent page)
     # ---------------------------------------------
@@ -666,6 +684,9 @@ async def get_chat(
 
             # LPUSH puts newest first; flip to chronological.
             cached_messages = list(reversed(cached[:limit]))
+
+            for message in cached_messages:
+                message["is_pinned"] = int(message.get("id") in pinned_ids)
 
             # Raw storage paths -> signed URLs.
             for message in cached_messages:
@@ -738,11 +759,16 @@ async def get_chat(
 
     await message_cache.clear_unread(current_user.id, chat_user.id)
 
+    serialized_messages = []
+    for message in messages:
+        message.is_pinned = message.id in pinned_ids
+        serialized_messages.append(serialize_message(message))
+
     return {
         "success": True,
         "current_user": serialize_user(current_user),
         "user": serialize_user(chat_user),
-        "messages": [serialize_message(message) for message in messages],
+        "messages": serialized_messages,
         "cached": False,
     }
 
@@ -1486,6 +1512,11 @@ async def delete_message(
     receiver_id = message.receiver_id
 
     message.is_deleted = 1
+    pinned = db.query(ChatPinnedMessage).filter(
+        ChatPinnedMessage.message_id == message_id
+    ).first()
+    if pinned:
+        db.delete(pinned)
     db.commit()
 
     await message_cache.invalidate_chat(sender_id, receiver_id)
@@ -1499,6 +1530,84 @@ async def delete_message(
         logger.exception("Could not send message deletion event")
 
     return {"success": True, "message": "Message deleted."}
+
+
+# ========================================================
+# PIN / UNPIN CHAT MESSAGE (SHARED WITH BOTH PARTICIPANTS)
+# ========================================================
+
+@router.post("/message/{message_id}/pin")
+async def pin_message(
+    message_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    current_user = await get_current_user(request, db)
+    message = db.query(ChatMessage).filter(ChatMessage.id == message_id).first()
+    if message is None or message.is_deleted:
+        raise HTTPException(status_code=404, detail="Message not found.")
+    partner_id = message.receiver_id if message.sender_id == current_user.id else message.sender_id
+    if current_user.id not in (message.sender_id, message.receiver_id):
+        raise HTTPException(status_code=403, detail="You are not part of this conversation.")
+    require_connected(db, current_user.id, partner_id)
+
+    pinned = db.query(ChatPinnedMessage).filter(
+        ChatPinnedMessage.message_id == message_id
+    ).first()
+    if pinned is None:
+        pinned = ChatPinnedMessage(message_id=message_id, pinned_by=current_user.id)
+        db.add(pinned)
+        try:
+            db.commit()
+            db.refresh(pinned)
+        except Exception:
+            db.rollback()
+            raise
+
+    await message_cache.invalidate_chat(message.sender_id, message.receiver_id)
+    event = {
+        "type": "message_pinned",
+        "message_id": message_id,
+        "pinned_by": pinned.pinned_by,
+        "pinned_at": pinned.pinned_at.isoformat() if pinned.pinned_at else None,
+    }
+    for participant_id in (message.sender_id, message.receiver_id):
+        try:
+            await chat_manager.send_to_user(participant_id, event)
+        except Exception:
+            logger.exception("Could not broadcast pinned message")
+    return {"success": True, "is_pinned": True, **event}
+
+
+@router.delete("/message/{message_id}/pin")
+async def unpin_message(
+    message_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    current_user = await get_current_user(request, db)
+    message = db.query(ChatMessage).filter(ChatMessage.id == message_id).first()
+    if message is None:
+        raise HTTPException(status_code=404, detail="Message not found.")
+    partner_id = message.receiver_id if message.sender_id == current_user.id else message.sender_id
+    if current_user.id not in (message.sender_id, message.receiver_id):
+        raise HTTPException(status_code=403, detail="You are not part of this conversation.")
+    require_connected(db, current_user.id, partner_id)
+
+    pinned = db.query(ChatPinnedMessage).filter(
+        ChatPinnedMessage.message_id == message_id
+    ).first()
+    if pinned:
+        db.delete(pinned)
+        db.commit()
+    await message_cache.invalidate_chat(message.sender_id, message.receiver_id)
+    event = {"type": "message_unpinned", "message_id": message_id}
+    for participant_id in (message.sender_id, message.receiver_id):
+        try:
+            await chat_manager.send_to_user(participant_id, event)
+        except Exception:
+            logger.exception("Could not broadcast unpinned message")
+    return {"success": True, "is_pinned": False, **event}
 
 
 # ========================================================
