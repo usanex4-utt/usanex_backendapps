@@ -45,7 +45,6 @@ from .routes import (
     chat,
     connections,
     couple_chat,
-    couple_heart_fusion,
     couple_realtime,
     internal_push,
     moment,
@@ -182,7 +181,6 @@ app.include_router(chat.router)
 app.include_router(connections.router)
 app.include_router(couple_realtime.router)
 app.include_router(couple_chat.router)
-app.include_router(couple_heart_fusion.router)
 app.include_router(profile.router)
 app.include_router(reels.router)
 app.include_router(search.router)
