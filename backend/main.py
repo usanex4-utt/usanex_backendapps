@@ -50,6 +50,7 @@ from .routes import (
     moment,
     notifications,
     profile,
+    posts,
     reels,
     search,
     users,
@@ -182,6 +183,7 @@ app.include_router(connections.router)
 app.include_router(couple_realtime.router)
 app.include_router(couple_chat.router)
 app.include_router(profile.router)
+app.include_router(posts.router)
 app.include_router(reels.router)
 app.include_router(search.router)
 app.include_router(users.router)
