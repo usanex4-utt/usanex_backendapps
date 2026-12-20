@@ -2424,6 +2424,18 @@ class ChatMessage(Base):
     )
 
 
+class ChatPinnedMessage(Base):
+    __tablename__ = "chat_pinned_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    message_id = Column(Integer, unique=True, index=True, nullable=False)
+    pinned_by = Column(Integer, index=True, nullable=False)
+    pinned_at = Column(DateTime, nullable=False, default=utcnow)
+
+    __table_args__ = (
+        Index("ix_chat_pinned_by_time", "pinned_by", "pinned_at"),
+    )
+
 
 class UserDeviceToken(Base):
     __tablename__ = "user_device_tokens"
