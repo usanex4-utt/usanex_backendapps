@@ -172,12 +172,14 @@ async def my_posts(
 
 @router.get("/user/{user_id}")
 async def user_posts(
-    user_id: int,
+    user_id: str,
     request: Request,
     db: Session = Depends(get_db),
 ):
     viewer = _require_user(await get_current_user_from_request(request=request, db=db))
-    owner = db.query(User).filter(User.user_id == user_id).first()\n    if owner is None and user_id.isdigit():\n        owner = db.query(User).filter(User.id == int(user_id)).first()
+    owner = db.query(User).filter(User.user_id == str(user_id)).first()
+    if owner is None and str(user_id).isdigit():
+        owner = db.query(User).filter(User.id == int(user_id)).first()
     if owner is None:
         raise HTTPException(status_code=404, detail="User not found")
     if owner.is_private and owner.id != viewer.id:
