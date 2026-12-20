@@ -2456,3 +2456,55 @@ class UserDeviceToken(Base):
 
 # =========================================================
 
+
+
+# =========================================================
+# POST MEDIA / LIKES / COMMENTS
+# New tables keep the existing posts table and old posts intact.
+# =========================================================
+
+class PostMedia(Base):
+    __tablename__ = "post_media"
+
+    id = Column(Integer, primary_key=True, index=True)
+    post_id = Column(Integer, index=True, nullable=False)
+    media_url = Column(String(2000), nullable=False)
+    media_type = Column(String(30), nullable=False, default="image")
+    file_key = Column(String(500), nullable=True)
+    position = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, nullable=False, default=utcnow)
+
+    __table_args__ = (
+        Index("ix_post_media_post_position", "post_id", "position"),
+    )
+
+
+class PostLike(Base):
+    __tablename__ = "post_likes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    post_id = Column(Integer, index=True, nullable=False)
+    user_id = Column(Integer, index=True, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("post_id", "user_id", name="uq_post_like_user"),
+        Index("ix_post_likes_post_created", "post_id", "created_at"),
+    )
+
+
+class PostComment(Base):
+    __tablename__ = "post_comments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    post_id = Column(Integer, index=True, nullable=False)
+    user_id = Column(Integer, index=True, nullable=False)
+    parent_id = Column(Integer, index=True, nullable=True)
+    content = Column(Text, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=utcnow)
+    updated_at = Column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
+
+    __table_args__ = (
+        Index("ix_post_comments_post_created", "post_id", "created_at"),
+        Index("ix_post_comments_parent", "parent_id"),
+    )
