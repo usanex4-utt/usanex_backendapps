@@ -160,6 +160,16 @@ async def posts_feed(
     return {"success": True, "posts": [_serialize(p, db, user.id) for p in rows]}
 
 
+@router.get("/mine")
+async def my_posts(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    viewer = _require_user(await get_current_user_from_request(request=request, db=db))
+    rows = db.query(Post).filter(Post.user_id == viewer.id).order_by(Post.created_at.desc(), Post.id.desc()).all()
+    return {"success": True, "posts": [_serialize(p, db, viewer.id) for p in rows]}
+
+
 @router.get("/user/{user_id}")
 async def user_posts(
     user_id: int,
