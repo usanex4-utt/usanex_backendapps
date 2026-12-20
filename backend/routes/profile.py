@@ -429,12 +429,9 @@ def build_profile_response(
         target_user.id,
     )
 
-    # Total content count.
-    total_posts_count = (
-        len(posts)
-        + reels_count
-        + videos_count
-    )
+    # Posts count includes only regular photo/video posts.
+    # Reels and longer videos are counted separately below.
+    total_posts_count = len(posts)
 
     # Serialize posts.
     content = [
