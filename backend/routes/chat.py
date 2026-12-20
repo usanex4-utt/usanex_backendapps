@@ -686,7 +686,7 @@ async def get_chat(
             cached_messages = list(reversed(cached[:limit]))
 
             for message in cached_messages:
-                message["is_pinned"] = int(message.get("id") in pinned_ids)
+                message["is_pinned"] = int(str(message.get("id")) in {str(value) for value in pinned_ids})
 
             # Raw storage paths -> signed URLs.
             for message in cached_messages:
