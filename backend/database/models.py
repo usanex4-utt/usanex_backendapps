@@ -2367,7 +2367,6 @@ class ChatMessage(Base):
     client_message_id = Column(
         String(128),
         nullable=True,
-        index=True,
     )
 
     reply_to_message_id = Column(
