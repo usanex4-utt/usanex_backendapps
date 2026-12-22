@@ -1,3 +1,9 @@
+
+import logging
+import re
+import time
+from contextlib import contextmanager
+
 from sqlalchemy import (
     inspect,
     text,
@@ -9,19 +15,135 @@ from .database import engine
 from . import models
 
 
+logger = logging.getLogger("usanex.migrations")
+
+# All backend instances must use the same PostgreSQL advisory-lock key.
+MIGRATION_LOCK_KEY = 74201920261222
+
+MIGRATION_LOCK_TIMEOUT = "10s"
+MIGRATION_STATEMENT_TIMEOUT = "300s"
+MIGRATION_ADVISORY_WAIT_SECONDS = 60
+
+
 # =========================================================
-# USANEX DATABASE MIGRATIONS
+# TRANSACTION HELPERS
+# =========================================================
+
+@contextmanager
+def migration_transaction():
+    """
+    Run one migration transaction with transaction-local timeouts.
+    SET LOCAL is automatically reset when the transaction ends.
+    """
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                f"SET LOCAL lock_timeout = "
+                f"'{MIGRATION_LOCK_TIMEOUT}'"
+            )
+        )
+        connection.execute(
+            text(
+                f"SET LOCAL statement_timeout = "
+                f"'{MIGRATION_STATEMENT_TIMEOUT}'"
+            )
+        )
+        yield connection
+
+
+def get_inspector():
+    """Return a fresh SQLAlchemy inspector."""
+    return inspect(engine)
+
+
+def get_table_columns(table_name):
+    """Return table columns, or None if the table does not exist."""
+    inspector = get_inspector()
+
+    if not inspector.has_table(table_name):
+        return None
+
+    return {
+        column["name"]: column
+        for column in inspector.get_columns(table_name)
+    }
+
+
+def normalize_default(value):
+    """
+    Normalize common PostgreSQL default expressions.
+
+    Examples:
+        'pending'::character varying -> pending
+        'pending'::varchar(20)       -> pending
+        0::bigint                    -> 0
+        false                        -> false
+    """
+    if value is None:
+        return None
+
+    result = str(value).strip()
+
+    # Remove enclosing parentheses.
+    while result.startswith("(") and result.endswith(")"):
+        result = result[1:-1].strip()
+
+    # Remove common PostgreSQL type casts at the end.
+    result = re.sub(
+        r"""
+        ::\s*
+        (?:
+            character\s+varying
+            | varchar
+            | character
+            | char
+            | text
+            | bigint
+            | integer
+            | int
+            | smallint
+            | boolean
+            | numeric
+            | decimal
+            | real
+            | double\s+precision
+        )
+        (?:\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\))?
+        (?:\[\])?
+        \s*$
+        """,
+        "",
+        result,
+        flags=re.IGNORECASE | re.VERBOSE,
+    ).strip()
+
+    # Remove surrounding SQL quotes.
+    if (
+        len(result) >= 2
+        and result.startswith("'")
+        and result.endswith("'")
+    ):
+        result = result[1:-1].replace("''", "'")
+
+    return result.strip().lower()
+
+
+def default_matches(column_info, expected):
+    actual = normalize_default(column_info.get("default"))
+    expected = normalize_default(expected)
+
+    return actual == expected
+
+
+# =========================================================
+# BOOLEAN / INTEGER COLUMN INITIALIZATION
 # =========================================================
 
 def get_zero_false_values(column):
     """
-    Return database-compatible values based on actual
-    PostgreSQL column datatype.
-
     INTEGER / BIGINT / SMALLINT -> 0
     BOOLEAN                    -> FALSE
     """
-
     column_type = column["type"]
     affinity = getattr(column_type, "_type_affinity", None)
 
@@ -38,114 +160,30 @@ def get_zero_false_values(column):
         }
 
     raise RuntimeError(
-        f"Unsupported datatype for boolean-like column: "
-        f"{column_type}. Manual migration required."
+        f"Unsupported datatype for column: {column_type}. "
+        "Manual migration required."
     )
 
 
 def initialize_boolean_column(table_name, column_name):
     """
-    Safely initialize a Boolean/Integer status column.
+    Initialize a Boolean/Integer column only when required.
 
-    - Supports existing INTEGER and BOOLEAN columns.
-    - Does not convert existing column datatypes.
-    - Preserves existing non-NULL values.
-    - Initializes only NULL values.
+    Existing non-NULL values are preserved.
+    Already-correct defaults and NOT NULL constraints are skipped.
     """
+    columns = get_table_columns(table_name)
 
-    inspector = inspect(engine)
-
-    if not inspector.has_table(table_name):
-        print(
-            f"[Usanex Migration] "
-            f"{table_name} table not found. Skipping.",
-            flush=True,
-        )
-        return
-
-    columns = {
-        column["name"]: column
-        for column in inspector.get_columns(table_name)
-    }
-
-    if column_name not in columns:
-        print(
-            f"[Usanex Migration] "
-            f"{table_name}.{column_name} not found. Skipping.",
-            flush=True,
-        )
-        return
-
-    values = get_zero_false_values(columns[column_name])
-
-    # Table and column names are internal constants supplied
-    # by the migration code, not user input.
-
-    with engine.begin() as connection:
-
-        connection.execute(
-            text(
-                f'''
-                UPDATE "{table_name}"
-                SET "{column_name}" = {values["value"]}
-                WHERE "{column_name}" IS NULL
-                '''
-            )
-        )
-
-        connection.execute(
-            text(
-                f'''
-                ALTER TABLE "{table_name}"
-                ALTER COLUMN "{column_name}"
-                SET DEFAULT {values["default"]}
-                '''
-            )
-        )
-
-        connection.execute(
-            text(
-                f'''
-                ALTER TABLE "{table_name}"
-                ALTER COLUMN "{column_name}"
-                SET NOT NULL
-                '''
-            )
-        )
-
-    print(
-        f"[Usanex Migration] "
-        f"{table_name}.{column_name} initialized "
-        f"(datatype: {columns[column_name]['type']}).",
-        flush=True,
-    )
-
-
-def initialize_string_column(
-    table_name: str,
-    column_name: str,
-    default_value: str,
-):
-    """
-    Safely initialize a String status column.
-    Preserves existing non-NULL values.
-    """
-
-    inspector = inspect(engine)
-
-    if not inspector.has_table(table_name):
+    if columns is None:
         print(
             f"[Usanex Migration] {table_name} not found. Skipping.",
             flush=True,
         )
         return
 
-    columns = {
-        column["name"]: column
-        for column in inspector.get_columns(table_name)
-    }
+    column_info = columns.get(column_name)
 
-    if column_name not in columns:
+    if column_info is None:
         print(
             f"[Usanex Migration] "
             f"{table_name}.{column_name} not found. Skipping.",
@@ -153,42 +191,58 @@ def initialize_string_column(
         )
         return
 
-    # ALTER COLUMN ... SET DEFAULT does not accept bind
-    # parameters, so quote the literal safely.
-    safe_default = str(default_value).replace("'", "''")
+    values = get_zero_false_values(column_info)
 
-    with engine.begin() as connection:
+    is_nullable = column_info.get("nullable", True)
 
-        connection.execute(
-            text(
-                f'''
-                UPDATE "{table_name}"
-                SET "{column_name}" = :default_value
-                WHERE "{column_name}" IS NULL
-                '''
-            ),
-            {"default_value": default_value},
+    has_correct_default = default_matches(
+        column_info,
+        values["default"],
+    )
+
+    if not is_nullable and has_correct_default:
+        print(
+            f"[Usanex Migration] "
+            f"{table_name}.{column_name} already initialized. "
+            "Skipping.",
+            flush=True,
         )
+        return
 
-        connection.execute(
-            text(
-                f'''
-                ALTER TABLE "{table_name}"
-                ALTER COLUMN "{column_name}"
-                SET DEFAULT '{safe_default}'
-                '''
+    with migration_transaction() as connection:
+
+        if is_nullable:
+            connection.execute(
+                text(
+                    f'''
+                    UPDATE "{table_name}"
+                    SET "{column_name}" = {values["value"]}
+                    WHERE "{column_name}" IS NULL
+                    '''
+                )
             )
-        )
 
-        connection.execute(
-            text(
-                f'''
-                ALTER TABLE "{table_name}"
-                ALTER COLUMN "{column_name}"
-                SET NOT NULL
-                '''
+        if not has_correct_default:
+            connection.execute(
+                text(
+                    f'''
+                    ALTER TABLE "{table_name}"
+                    ALTER COLUMN "{column_name}"
+                    SET DEFAULT {values["default"]}
+                    '''
+                )
             )
-        )
+
+        if is_nullable:
+            connection.execute(
+                text(
+                    f'''
+                    ALTER TABLE "{table_name}"
+                    ALTER COLUMN "{column_name}"
+                    SET NOT NULL
+                    '''
+                )
+            )
 
     print(
         f"[Usanex Migration] "
@@ -197,52 +251,130 @@ def initialize_string_column(
     )
 
 
-def run_migrations():
+# =========================================================
+# STRING COLUMN INITIALIZATION
+# =========================================================
+
+def initialize_string_column(
+    table_name,
+    column_name,
+    default_value,
+):
     """
-    USANEX database migrations.
+    Initialize a String column only when required.
 
-    - Enable pgvector.
-    - Add missing model columns.
-    - Preserve existing data.
-    - Initialize safe defaults.
-    - Support INTEGER and BOOLEAN status columns.
-    - Initialize UploadThing file key columns.
-    - Ensure Reel Like uniqueness.
-    - Make connection_request_id nullable.
+    Existing non-NULL values are preserved.
+    Already-correct defaults and NOT NULL constraints are skipped.
     """
+    columns = get_table_columns(table_name)
 
-    print("[Usanex Migration] Starting migrations...", flush=True)
+    if columns is None:
+        print(
+            f"[Usanex Migration] {table_name} not found. Skipping.",
+            flush=True,
+        )
+        return
 
-    # -----------------------------------------------------
-    # 0. Raise timeouts so DDL does not hit Render's
-    #    default statement_timeout on large tables.
-    # -----------------------------------------------------
-    with engine.begin() as connection:
-        connection.execute(text("SET statement_timeout = '300s'"))
-        connection.execute(text("SET lock_timeout = '60s'"))
+    column_info = columns.get(column_name)
+
+    if column_info is None:
+        print(
+            f"[Usanex Migration] "
+            f"{table_name}.{column_name} not found. Skipping.",
+            flush=True,
+        )
+        return
+
+    is_nullable = column_info.get("nullable", True)
+
+    has_correct_default = default_matches(
+        column_info,
+        default_value,
+    )
+
+    if not is_nullable and has_correct_default:
+        print(
+            f"[Usanex Migration] "
+            f"{table_name}.{column_name} already initialized. "
+            "Skipping ALTER TABLE.",
+            flush=True,
+        )
+        return
+
+    safe_default = str(default_value).replace("'", "''")
+
+    with migration_transaction() as connection:
+
+        if is_nullable:
+            connection.execute(
+                text(
+                    f'''
+                    UPDATE "{table_name}"
+                    SET "{column_name}" = :default_value
+                    WHERE "{column_name}" IS NULL
+                    '''
+                ),
+                {"default_value": default_value},
+            )
+
+        if not has_correct_default:
+            connection.execute(
+                text(
+                    f'''
+                    ALTER TABLE "{table_name}"
+                    ALTER COLUMN "{column_name}"
+                    SET DEFAULT '{safe_default}'
+                    '''
+                )
+            )
+
+        if is_nullable:
+            connection.execute(
+                text(
+                    f'''
+                    ALTER TABLE "{table_name}"
+                    ALTER COLUMN "{column_name}"
+                    SET NOT NULL
+                    '''
+                )
+            )
 
     print(
-        "[Usanex Migration] Timeouts set (statement=300s, lock=60s).",
+        f"[Usanex Migration] "
+        f"{table_name}.{column_name} initialized.",
         flush=True,
     )
 
+
+# =========================================================
+# MAIN MIGRATION BODY
+# =========================================================
+
+def _run_migrations_locked():
+    """
+    Migration body. Called only after the PostgreSQL advisory
+    lock has been acquired.
+    """
+
     # -----------------------------------------------------
-    # 1. Enable pgvector extension
+    # 1. Enable pgvector
     # -----------------------------------------------------
 
-    with engine.begin() as connection:
-
+    with migration_transaction() as connection:
         connection.execute(
             text("CREATE EXTENSION IF NOT EXISTS vector")
         )
 
-    print("[Usanex Migration] pgvector extension checked.", flush=True)
+    print(
+        "[Usanex Migration] pgvector extension checked.",
+        flush=True,
+    )
 
     # -----------------------------------------------------
-    # 2. Add missing columns from SQLAlchemy models
+    # 2. Add missing SQLAlchemy model columns
     # -----------------------------------------------------
 
-    inspector = inspect(engine)
+    inspector = get_inspector()
 
     for table_name, table in models.Base.metadata.tables.items():
 
@@ -265,7 +397,7 @@ def run_migrations():
 
             sql = f'''
                 ALTER TABLE "{table_name}"
-                ADD COLUMN "{column.name}" {column_type}
+                ADD COLUMN IF NOT EXISTS "{column.name}" {column_type}
             '''
 
             print(
@@ -274,17 +406,18 @@ def run_migrations():
                 flush=True,
             )
 
-            with engine.begin() as connection:
-
+            with migration_transaction() as connection:
                 connection.execute(text(sql))
 
+            existing_columns.add(column.name)
+
     print(
-        "[Usanex Migration] Missing columns checked.",
+        "[Usanex Migration] Missing model columns checked.",
         flush=True,
     )
 
     # -----------------------------------------------------
-    # 3. Initialize Reel media processing status
+    # 3. Reel media processing status
     # -----------------------------------------------------
 
     initialize_string_column(
@@ -294,45 +427,40 @@ def run_migrations():
     )
 
     # -----------------------------------------------------
-    # 4. Initialize UploadThing file keys
+    # 4. UploadThing columns
     # -----------------------------------------------------
 
-    with engine.begin() as connection:
+    with migration_transaction() as connection:
 
-        connection.execute(
-            text("""
-                ALTER TABLE IF EXISTS reels
-                ADD COLUMN IF NOT EXISTS uploadthing_file_key VARCHAR(500)
-            """)
-        )
+        connection.execute(text("""
+            ALTER TABLE IF EXISTS reels
+            ADD COLUMN IF NOT EXISTS uploadthing_file_key
+            VARCHAR(500)
+        """))
 
-        connection.execute(
-            text("""
-                ALTER TABLE IF EXISTS reels
-                ADD COLUMN IF NOT EXISTS uploadthing_processed_file_key VARCHAR(500)
-            """)
-        )
+        connection.execute(text("""
+            ALTER TABLE IF EXISTS reels
+            ADD COLUMN IF NOT EXISTS uploadthing_processed_file_key
+            VARCHAR(500)
+        """))
 
-        connection.execute(
-            text("""
-                ALTER TABLE IF EXISTS reels
-                ADD COLUMN IF NOT EXISTS uploadthing_processed_url VARCHAR(1000)
-            """)
-        )
+        connection.execute(text("""
+            ALTER TABLE IF EXISTS reels
+            ADD COLUMN IF NOT EXISTS uploadthing_processed_url
+            VARCHAR(1000)
+        """))
 
-        connection.execute(
-            text("""
-                ALTER TABLE IF EXISTS reels
-                ADD COLUMN IF NOT EXISTS thumbnail_file_key VARCHAR(500)
-            """)
-        )
+        connection.execute(text("""
+            ALTER TABLE IF EXISTS reels
+            ADD COLUMN IF NOT EXISTS thumbnail_file_key
+            VARCHAR(500)
+        """))
 
-        connection.execute(
-            text("""
-                ALTER TABLE IF EXISTS reels
-                ADD COLUMN IF NOT EXISTS cloudinary_original_url VARCHAR(1000)
-            """)
-        )
+        connection.execute(text("""
+            ALTER TABLE IF EXISTS reels
+            ADD COLUMN IF NOT EXISTS cloudinary_original_url
+            VARCHAR(1000)
+        """))
 
     print(
         "[Usanex Migration] UploadThing columns checked.",
@@ -340,20 +468,21 @@ def run_migrations():
     )
 
     # -----------------------------------------------------
-    # 5. Initialize Chat delivered status
+    # 5. Chat message status columns
     # -----------------------------------------------------
 
     initialize_boolean_column(
         table_name="chat_messages",
         column_name="is_delivered",
     )
+
     initialize_boolean_column(
         table_name="chat_messages",
         column_name="is_edited",
     )
 
     # -----------------------------------------------------
-    # 6. Initialize Reel download preference
+    # 6. Reel download preference
     # -----------------------------------------------------
 
     initialize_boolean_column(
@@ -362,106 +491,71 @@ def run_migrations():
     )
 
     # -----------------------------------------------------
-    # 7. Initialize Reel likes_count
-    #    Idempotent: skip ALTERs if already NOT NULL + default 0.
+    # 7. Reel likes_count
     # -----------------------------------------------------
 
-    inspector = inspect(engine)
+    reel_columns = get_table_columns("reels")
 
-    if inspector.has_table("reels"):
+    if reel_columns is not None and "likes_count" in reel_columns:
 
-        reel_columns = {
-            column["name"]: column
-            for column in inspector.get_columns("reels")
-        }
+        column_info = reel_columns["likes_count"]
 
-        if "likes_count" in reel_columns:
+        is_nullable = column_info.get("nullable", True)
 
-            col_info = reel_columns["likes_count"]
-            already_not_null = not col_info.get("nullable", True)
-            default_val = col_info.get("default")
+        has_correct_default = default_matches(
+            column_info,
+            "0",
+        )
 
-            # default may be None, '0', "0", or "0::bigint"
-            has_zero_default = (
-                default_val is not None
-                and str(default_val).strip("'\"").split("::")[0] == "0"
-            )
-
-            if already_not_null and has_zero_default:
-                print(
-                    "[Usanex Migration] reels.likes_count already "
-                    "initialized. Skipping.",
-                    flush=True,
-                )
-            else:
-                with engine.begin() as connection:
-
-                    # Step 1: NULL values ko 0 se replace karo
-                    connection.execute(
-                        text("""
-                            UPDATE reels
-                            SET likes_count = 0
-                            WHERE likes_count IS NULL
-                        """)
-                    )
-
-                    # Step 2: Default value 0 set karo
-                    connection.execute(
-                        text("""
-                            ALTER TABLE reels
-                            ALTER COLUMN likes_count
-                            SET DEFAULT 0
-                        """)
-                    )
-
-                    # Step 3: NULL values prevent karo
-                    connection.execute(
-                        text("""
-                            ALTER TABLE reels
-                            ALTER COLUMN likes_count
-                            SET NOT NULL
-                        """)
-                    )
-
-                print(
-                    "[Usanex Migration] "
-                    "Reel likes_count initialized.",
-                    flush=True,
-                )
-
-        else:
+        if not is_nullable and has_correct_default:
             print(
                 "[Usanex Migration] "
-                "likes_count column does not exist. Skipping.",
+                "reels.likes_count already initialized. Skipping.",
+                flush=True,
+            )
+        else:
+            with migration_transaction() as connection:
+
+                if is_nullable:
+                    connection.execute(text("""
+                        UPDATE reels
+                        SET likes_count = 0
+                        WHERE likes_count IS NULL
+                    """))
+
+                if not has_correct_default:
+                    connection.execute(text("""
+                        ALTER TABLE reels
+                        ALTER COLUMN likes_count
+                        SET DEFAULT 0
+                    """))
+
+                if is_nullable:
+                    connection.execute(text("""
+                        ALTER TABLE reels
+                        ALTER COLUMN likes_count
+                        SET NOT NULL
+                    """))
+
+            print(
+                "[Usanex Migration] "
+                "reels.likes_count initialized.",
                 flush=True,
             )
 
-    else:
-        print(
-            "[Usanex Migration] "
-            "reels table does not exist. Skipping.",
-            flush=True,
-        )
-
     # -----------------------------------------------------
-    # 8. Ensure unique Like per user and Reel
+    # 8. Reel Like uniqueness and indexes
     # -----------------------------------------------------
 
-    inspector = inspect(engine)
+    like_columns = get_table_columns("reel_likes")
 
-    if inspector.has_table("reel_likes"):
+    if like_columns is not None:
 
-        like_columns = {
-            column["name"]
-            for column in inspector.get_columns("reel_likes")
-        }
-
-        required_columns = {
-            "user_id",
-            "reel_id",
-        }
+        required_columns = {"user_id", "reel_id"}
 
         if required_columns.issubset(like_columns):
+
+            inspector = get_inspector()
 
             constraints = inspector.get_unique_constraints(
                 "reel_likes"
@@ -483,18 +577,19 @@ def run_migrations():
                 None,
             )
 
-            if named and set(
-                named.get("column_names") or []
-            ) != required_columns:
-
+            if (
+                named
+                and set(named.get("column_names") or [])
+                != required_columns
+            ):
                 raise RuntimeError(
-                    "Existing Reel Like constraint has "
-                    "unexpected columns. Manual review required."
+                    "Existing Reel Like constraint has unexpected "
+                    "columns. Manual review required."
                 )
 
             if not has_unique:
 
-                with engine.begin() as connection:
+                with migration_transaction() as connection:
 
                     duplicate = connection.execute(text("""
                         SELECT
@@ -508,13 +603,11 @@ def run_migrations():
                     """)).first()
 
                     if duplicate:
-
                         raise RuntimeError(
                             "Duplicate Reel Likes found: "
                             f"user_id={duplicate[0]}, "
                             f"reel_id={duplicate[1]}. "
-                            "No data was deleted. "
-                            "Resolve duplicates manually."
+                            "No data was deleted. Resolve manually."
                         )
 
                     connection.execute(text("""
@@ -537,9 +630,7 @@ def run_migrations():
                     flush=True,
                 )
 
-            # Lookup indexes
-
-            with engine.begin() as connection:
+            with migration_transaction() as connection:
 
                 connection.execute(text("""
                     CREATE INDEX IF NOT EXISTS
@@ -554,78 +645,53 @@ def run_migrations():
                 """))
 
             print(
-                "[Usanex Migration] "
-                "Reel Like indexes checked.",
+                "[Usanex Migration] Reel Like indexes checked.",
                 flush=True,
             )
 
     # -----------------------------------------------------
-    # 9. Make connection_request_id nullable
+    # 9. connection_request_id nullable
     # -----------------------------------------------------
 
-    inspector = inspect(engine)
+    notification_columns = get_table_columns(
+        "connection_notifications"
+    )
 
-    if inspector.has_table("connection_notifications"):
+    if (
+        notification_columns is not None
+        and "connection_request_id" in notification_columns
+    ):
 
-        notification_columns = {
-            column["name"]: column
-            for column in inspector.get_columns(
-                "connection_notifications"
+        is_nullable = notification_columns[
+            "connection_request_id"
+        ].get("nullable", True)
+
+        if is_nullable:
+            print(
+                "[Usanex Migration] "
+                "connection_request_id already nullable. Skipping.",
+                flush=True,
             )
-        }
-
-        if "connection_request_id" in notification_columns:
-
-            is_nullable = notification_columns[
-                "connection_request_id"
-            ]["nullable"]
-
-            if not is_nullable:
-
-                with engine.begin() as connection:
-
-                    connection.execute(text("""
-                        ALTER TABLE connection_notifications
-                        ALTER COLUMN connection_request_id
-                        DROP NOT NULL
-                    """))
-
-                print(
-                    "[Usanex Migration] "
-                    "connection_notifications."
-                    "connection_request_id -> nullable.",
-                    flush=True,
-                )
-
-            else:
-
-                print(
-                    "[Usanex Migration] "
-                    "connection_request_id already nullable.",
-                    flush=True,
-                )
-
         else:
+            with migration_transaction() as connection:
+                connection.execute(text("""
+                    ALTER TABLE connection_notifications
+                    ALTER COLUMN connection_request_id
+                    DROP NOT NULL
+                """))
 
             print(
                 "[Usanex Migration] "
-                "connection_request_id column not found.",
+                "connection_request_id made nullable.",
                 flush=True,
             )
 
-    else:
-
-        print(
-            "[Usanex Migration] "
-            "connection_notifications table not found.",
-            flush=True,
-        )
-
     # -----------------------------------------------------
-    # 10. Reel download watermark job migrations
+    # 10. Reel download columns
     # -----------------------------------------------------
 
-    with engine.begin() as connection:
+    with migration_transaction() as connection:
+
         connection.execute(text("""
             ALTER TABLE IF EXISTS reel_downloads
             ADD COLUMN IF NOT EXISTS status
@@ -634,12 +700,14 @@ def run_migrations():
 
         connection.execute(text("""
             ALTER TABLE IF EXISTS reel_downloads
-            ADD COLUMN IF NOT EXISTS download_url VARCHAR(1000)
+            ADD COLUMN IF NOT EXISTS download_url
+            VARCHAR(1000)
         """))
 
         connection.execute(text("""
             ALTER TABLE IF EXISTS reel_downloads
-            ADD COLUMN IF NOT EXISTS uploadthing_file_key VARCHAR(500)
+            ADD COLUMN IF NOT EXISTS uploadthing_file_key
+            VARCHAR(500)
         """))
 
         connection.execute(text("""
@@ -647,19 +715,16 @@ def run_migrations():
             ADD COLUMN IF NOT EXISTS error TEXT
         """))
 
-    print("[Usanex Migration] Reel download columns checked.", flush=True)
+    print(
+        "[Usanex Migration] Reel download columns checked.",
+        flush=True,
+    )
 
     # -----------------------------------------------------
-    # 11. Migration completed (MOVE TO END — was misplaced)
+    # 11. AI Spirit memory sharing
     # -----------------------------------------------------
 
-    print("[Usanex Migration] Completed successfully.", flush=True)
-
-    # -----------------------------------------------------
-    # 11. AI Spirit memory sharing permissions
-    # -----------------------------------------------------
-
-    with engine.begin() as connection:
+    with migration_transaction() as connection:
         connection.execute(text("""
             ALTER TABLE IF EXISTS ai_spirit_memories
             ADD COLUMN IF NOT EXISTS is_shareable
@@ -671,8 +736,111 @@ def run_migrations():
         flush=True,
     )
 
-    # -----------------------------------------------------
-    # 12. Migration completed
-    # -----------------------------------------------------
+    print(
+        "[Usanex Migration] Completed successfully.",
+        flush=True,
+    )
 
-    print("[Usanex Migration] Completed successfully.", flush=True)
+
+# =========================================================
+# PUBLIC MIGRATION ENTRY POINT
+# =========================================================
+
+def run_migrations():
+    """
+    Acquire a PostgreSQL session-level advisory lock before
+    running migrations.
+
+    Waits for a maximum of 60 seconds.
+    The lock is held for the complete migration run.
+    """
+
+    print(
+        "[Usanex Migration] Waiting for migration lock...",
+        flush=True,
+    )
+
+    lock_connection = engine.connect()
+    lock_acquired = False
+
+    try:
+        deadline = (
+            time.monotonic()
+            + MIGRATION_ADVISORY_WAIT_SECONDS
+        )
+
+        while True:
+
+            acquired = lock_connection.execute(
+                text(
+                    "SELECT pg_try_advisory_lock(:lock_key)"
+                ),
+                {"lock_key": MIGRATION_LOCK_KEY},
+            ).scalar_one()
+
+            if acquired:
+                lock_acquired = True
+
+                # Session-level advisory locks survive COMMIT.
+                lock_connection.commit()
+                break
+
+            # End the transaction before waiting again.
+            lock_connection.commit()
+
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    "Could not acquire database migration lock "
+                    f"within {MIGRATION_ADVISORY_WAIT_SECONDS} seconds."
+                )
+
+            time.sleep(1)
+
+        print(
+            "[Usanex Migration] Migration lock acquired.",
+            flush=True,
+        )
+
+        _run_migrations_locked()
+
+    except Exception:
+        logger.exception(
+            "USANEX database migration failed."
+        )
+        raise
+
+    finally:
+
+        if lock_acquired:
+            try:
+                unlocked = lock_connection.execute(
+                    text(
+                        "SELECT pg_advisory_unlock(:lock_key)"
+                    ),
+                    {"lock_key": MIGRATION_LOCK_KEY},
+                ).scalar_one()
+
+                lock_connection.commit()
+
+                if unlocked:
+                    print(
+                        "[Usanex Migration] "
+                        "Migration lock released.",
+                        flush=True,
+                    )
+                else:
+                    logger.error(
+                        "PostgreSQL reported migration lock "
+                        "was not held during unlock."
+                    )
+
+            except Exception:
+                logger.exception(
+                    "Failed to release migration advisory lock."
+                )
+
+                # Do not return a possibly lock-holding connection
+                # to the SQLAlchemy pool.
+                lock_connection.invalidate()
+
+        lock_connection.close()
