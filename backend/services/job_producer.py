@@ -1,15 +1,11 @@
+
 """
 Redis producer for the C++ media worker.
 
 The worker consumes `usanex:jobs:media` and pushes results back on
-`usanex:jobs:media:results`. Only three job types are used today:
+`usanex:jobs:media:results`.
 
-    thumbnail_batch     -- extract + upload multiple thumbnails
-    transcode           -- normalise video for the feed
-    watermark_download  -- watermarked download render
-
-Enqueue failures are logged and reported via the return value; callers
-must treat job submission as best-effort.
+Media jobs use Redis Cloud, separate from Upstash auth/session Redis.
 """
 
 from __future__ import annotations
@@ -17,7 +13,7 @@ from __future__ import annotations
 import json
 import logging
 
-from backend.core.redis_client import get_redis
+from backend.core.redis_client import get_redis_cloud
 
 logger = logging.getLogger(__name__)
 
@@ -25,11 +21,14 @@ QUEUE = "usanex:jobs:media"
 
 
 async def enqueue(job: dict) -> bool:
-    """LPUSH a JSON job onto the media queue. Returns True on success."""
+    """LPUSH a JSON job onto the Redis Cloud media queue."""
     try:
-        await get_redis().lpush(QUEUE, json.dumps(job))
+        redis_client = get_redis_cloud()
+        await redis_client.lpush(QUEUE, json.dumps(job))
+
         logger.info("[job] enqueued %s", job.get("type"))
         return True
+
     except Exception as exc:
         logger.warning("job enqueue failed: %s", exc)
         return False
