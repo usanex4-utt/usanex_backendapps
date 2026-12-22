@@ -482,6 +482,39 @@ def _run_migrations_locked():
     )
 
     # -----------------------------------------------------
+    # 5.1. Chat client message idempotency
+    # -----------------------------------------------------
+
+    chat_message_columns = get_table_columns("chat_messages")
+
+    if chat_message_columns is not None:
+
+        with migration_transaction() as connection:
+
+            connection.execute(text("""
+                ALTER TABLE public.chat_messages
+                ADD COLUMN IF NOT EXISTS client_message_id TEXT
+            """))
+
+            connection.execute(text("""
+                CREATE UNIQUE INDEX IF NOT EXISTS
+                uq_chat_messages_sender_client_message_id
+                ON public.chat_messages (sender_id, client_message_id)
+                WHERE client_message_id IS NOT NULL
+            """))
+
+        print(
+            "[Usanex Migration] Chat message idempotency checked.",
+            flush=True,
+        )
+
+    else:
+        print(
+            "[Usanex Migration] chat_messages table not found; "
+            "idempotency migration skipped.",
+            flush=True,
+        )
+    # -----------------------------------------------------
     # 6. Reel download preference
     # -----------------------------------------------------
 
