@@ -10,16 +10,13 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 
 logger = logging.getLogger("usanex.db")
 
-
 # =========================================================
 # DATABASE CONFIGURATION
 # =========================================================
 
 SLOW_QUERY_THRESHOLD_MS = 1000
 
-load_dotenv(
-    Path(__file__).resolve().parents[2] / ".env"
-)
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
@@ -28,7 +25,6 @@ if not DATABASE_URL:
         "DATABASE_URL environment variable is not set"
     )
 
-
 # Normalize PostgreSQL driver.
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace(
@@ -36,7 +32,6 @@ if DATABASE_URL.startswith("postgres://"):
         "postgresql+psycopg://",
         1,
     )
-
 elif DATABASE_URL.startswith("postgresql://"):
     DATABASE_URL = DATABASE_URL.replace(
         "postgresql://",
@@ -44,31 +39,43 @@ elif DATABASE_URL.startswith("postgresql://"):
         1,
     )
 
+# =========================================================
+# CONNECTION POOL
+# =========================================================
 
-# =========================================================
-# SQLALCHEMY ENGINE
-# =========================================================
+POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "5"))
+MAX_OVERFLOW = int(os.getenv("DB_MAX_OVERFLOW", "2"))
+POOL_TIMEOUT = int(os.getenv("DB_POOL_TIMEOUT", "20"))
+POOL_RECYCLE = int(os.getenv("DB_POOL_RECYCLE", "300"))
+
+if POOL_SIZE < 1:
+    raise RuntimeError("DB_POOL_SIZE must be at least 1")
+
+if MAX_OVERFLOW < 0:
+    raise RuntimeError("DB_MAX_OVERFLOW cannot be negative")
 
 engine = create_engine(
     DATABASE_URL,
-
-    # Connection health.
     pool_pre_ping=True,
-    pool_recycle=300,
-
-    # Keep per-process connections controlled.
-    # Maximum connections per process = 10.
-    pool_size=5,
-    max_overflow=5,
-    pool_timeout=15,
+    pool_recycle=POOL_RECYCLE,
+    pool_size=POOL_SIZE,
+    max_overflow=MAX_OVERFLOW,
+    pool_timeout=POOL_TIMEOUT,
     pool_use_lifo=True,
-
+    pool_reset_on_return="rollback",
     connect_args={
         "connect_timeout": 10,
         "application_name": "usanex-backend",
     },
 )
 
+logger.info(
+    "DB_POOL_CONFIG size=%s overflow=%s maximum=%s timeout=%s",
+    POOL_SIZE,
+    MAX_OVERFLOW,
+    POOL_SIZE + MAX_OVERFLOW,
+    POOL_TIMEOUT,
+)
 
 # =========================================================
 # CONNECTION HOLD DIAGNOSTICS
@@ -106,6 +113,24 @@ def _log_connection_checkin(
         logger.warning(
             "DB_CONNECTION_HOLD %.0fms pool=%s",
             duration_ms,
+            engine.pool.status(),
+        )
+
+
+@event.listens_for(engine.pool, "checkout")
+def _log_pool_checkout(
+    dbapi_connection,
+    connection_record,
+    connection_proxy,
+):
+    checked_out = engine.pool.checkedout()
+
+    if checked_out >= POOL_SIZE:
+        logger.warning(
+            "DB_POOL_HIGH_USAGE checked_out=%s configured_size=%s overflow=%s status=%s",
+            checked_out,
+            POOL_SIZE,
+            MAX_OVERFLOW,
             engine.pool.status(),
         )
 
@@ -165,7 +190,6 @@ def _log_slow_query(
         )
 
 
-# Clean up timing stack when SQL execution raises.
 @event.listens_for(engine, "handle_error")
 def _cleanup_failed_query_timing(exception_context):
     connection = exception_context.connection
