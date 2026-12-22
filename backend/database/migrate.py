@@ -482,6 +482,21 @@ def _run_migrations_locked():
     )
 
     # -----------------------------------------------------
+    # 5a. Chat client message id + idempotency index
+    # -----------------------------------------------------
+    with migration_transaction() as connection:
+        connection.execute(text("""
+            ALTER TABLE IF EXISTS chat_messages
+            ADD COLUMN IF NOT EXISTS client_message_id VARCHAR(128)
+        """))
+        connection.execute(text("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+            uq_chat_messages_sender_client_message_id
+            ON chat_messages (sender_id, client_message_id)
+            WHERE client_message_id IS NOT NULL
+        """))
+
+    # -----------------------------------------------------
     # 6. Reel download preference
     # -----------------------------------------------------
 

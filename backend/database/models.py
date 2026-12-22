@@ -2362,6 +2362,13 @@ class ChatMessage(Base):
         String(30),
         nullable=True,
     )
+
+    # Stable client-generated ID used for idempotent message delivery.
+    client_message_id = Column(
+        String(128),
+        nullable=True,
+    )
+
     reply_to_message_id = Column(
       Integer,
       nullable=True,
