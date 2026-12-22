@@ -17,7 +17,9 @@ from backend.core.logging import configure_logging
 from backend.core.redis_client import (
     close_redis,
     init_redis,
+    init_redis_cloud,
     ping_redis,
+    ping_redis_cloud,
 )
 from backend.database.database import Base, engine
 from backend.database.migrate import run_migrations
@@ -34,7 +36,6 @@ SELF_PING_TIMEOUT = 20.0
 
 
 async def _self_ping_loop() -> None:
-    """Poll the public URL every 10 minutes to keep the free tier warm."""
     async with httpx.AsyncClient(timeout=SELF_PING_TIMEOUT) as client:
         while True:
             try:
@@ -50,7 +51,6 @@ async def _self_ping_loop() -> None:
 
 
 async def startup(app: FastAPI) -> dict[str, Any]:
-    """Run all boot-time work."""
     configure_logging()
     logger.info("[Usanex] Starting application...")
 
@@ -59,9 +59,9 @@ async def startup(app: FastAPI) -> dict[str, Any]:
 
     with engine.begin() as conn:
         conn.execute(_sql_text("CREATE EXTENSION IF NOT EXISTS vector"))
+
     logger.info("[Usanex] pgvector extension ready")
 
-    # All model modules must be imported before this create_all call.
     Base.metadata.create_all(bind=engine)
     logger.info("[Usanex] Database tables created successfully")
 
@@ -71,78 +71,115 @@ async def startup(app: FastAPI) -> dict[str, Any]:
     run_moment_migrations()
     logger.info("[Usanex] Moment schema ready")
 
-    init_redis()
+    # -----------------------------------------------------
+    # UPSTASH: Authentication / sessions
+    # -----------------------------------------------------
 
-    redis_ok = False
+    upstash_initialized = False
+    upstash_ok = False
+
     try:
-        redis_ok = await ping_redis()
-    except Exception as exc:
-        logger.warning("[Usanex] Redis ping raised error: %s", exc)
+        init_redis()
+        upstash_initialized = True
+        upstash_ok = await ping_redis()
+    except Exception:
+        logger.exception("[Usanex] Upstash initialization failed")
 
-    if redis_ok:
-        logger.info("[Usanex] Redis connected successfully")
+    if upstash_ok:
+        logger.info("[Usanex] Upstash connected")
+    else:
+        logger.warning("[Usanex] Upstash unavailable")
+
+    # -----------------------------------------------------
+    # REDIS CLOUD: WebSocket / media queue
+    # -----------------------------------------------------
+
+    redis_cloud_initialized = False
+    redis_cloud_ok = False
+
+    try:
+        init_redis_cloud()
+        redis_cloud_initialized = True
+        redis_cloud_ok = await ping_redis_cloud()
+    except Exception:
+        logger.exception("[Usanex] Redis Cloud initialization failed")
+
+    if redis_cloud_ok:
+        logger.info("[Usanex] Redis Cloud connected")
+
         try:
             await redis_ws_manager.start()
-            logger.info("[Usanex] WebSocket Redis Manager started")
-        except Exception as exc:
-            logger.warning(
-                "[Usanex] WebSocket Redis Manager failed to start: %s",
-                exc,
+            logger.info("[Usanex] Redis Cloud WebSocket manager started")
+        except Exception:
+            logger.exception(
+                "[Usanex] Redis Cloud WebSocket manager failed to start"
             )
     else:
         logger.warning(
-            "[Usanex] Redis is not reachable at startup; "
-            "continuing in degraded mode"
+            "[Usanex] Redis Cloud unavailable; "
+            "WebSocket Pub/Sub is in degraded mode"
         )
 
-    # Start the result consumer even if the initial PING failed.
-    # It retries Redis operations in its own loop and can recover when
-    # Redis becomes reachable without requiring an API redeploy/restart.
-    media_result_task = asyncio.create_task(consume_media_results())
-    logger.info("[Usanex] Media Result Consumer task scheduled")
+    # Start consumer only when Redis Cloud client was initialized.
+    # Its own retry loop handles temporary Redis outages.
+    media_result_task = None
 
-    # Start self-ping task.
-    ping_task = asyncio.create_task(_self_ping_loop())
+    if redis_cloud_initialized:
+        media_result_task = asyncio.create_task(
+            consume_media_results(),
+            name="usanex-media-result-consumer",
+        )
+        logger.info("[Usanex] Media Result Consumer scheduled")
+    else:
+        logger.warning(
+            "[Usanex] Media Result Consumer not started: "
+            "Redis Cloud is not configured"
+        )
+
+    ping_task = asyncio.create_task(
+        _self_ping_loop(),
+        name="usanex-self-ping",
+    )
 
     return {
         "media_result_task": media_result_task,
         "ping_task": ping_task,
+        "upstash_initialized": upstash_initialized,
+        "redis_cloud_initialized": redis_cloud_initialized,
     }
 
 
 async def shutdown(handles: dict[str, Any]) -> None:
-    """Cancel background tasks and close connections."""
     media_result_task = handles.get("media_result_task")
     ping_task = handles.get("ping_task")
 
-    if media_result_task is not None:
-        logger.info("[Usanex] Stopping Media Result Consumer...")
-        media_result_task.cancel()
-        try:
-            await media_result_task
-        except asyncio.CancelledError:
-            pass
+    for task_name, task in (
+        ("Media Result Consumer", media_result_task),
+        ("Self-ping", ping_task),
+    ):
+        if task is None:
+            continue
 
-    if ping_task is not None:
-        logger.info("[Usanex] Stopping Self-ping task...")
-        ping_task.cancel()
+        logger.info("[Usanex] Stopping %s...", task_name)
+        task.cancel()
+
         try:
-            await ping_task
+            await task
         except asyncio.CancelledError:
             pass
+        except Exception:
+            logger.exception("[Usanex] Error stopping %s", task_name)
 
     logger.info("[Usanex] Stopping WebSocket Redis Manager...")
+
     try:
         await redis_ws_manager.stop()
-    except Exception as exc:
-        logger.warning(
-            "[Usanex] Error stopping WebSocket Redis Manager: %s",
-            exc,
-        )
+    except Exception:
+        logger.exception("[Usanex] WebSocket manager shutdown error")
 
     try:
         await close_redis()
-    except Exception as exc:
-        logger.warning("[Usanex] Error closing Redis: %s", exc)
+    except Exception:
+        logger.exception("[Usanex] Redis shutdown error")
 
     logger.info("[Usanex] Shutdown complete")
