@@ -391,6 +391,7 @@ async def delete_post(post_id: int, request: Request, db: Session = Depends(get_
     db.query(PostMedia).filter(PostMedia.post_id == post_id).delete(synchronize_session=False)
     db.query(PostLike).filter(PostLike.post_id == post_id).delete(synchronize_session=False)
     db.query(PostComment).filter(PostComment.post_id == post_id).delete(synchronize_session=False)
+    db.query(PostInteraction).filter(PostInteraction.post_id == post_id).delete(synchronize_session=False)
     db.delete(post)
     db.commit()
     return {"success": True, "deleted": True}
