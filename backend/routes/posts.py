@@ -556,6 +556,11 @@ async def delete_post(post_id: int, request: Request, db: Session = Depends(get_
     post = db.query(Post).filter(Post.id == post_id, Post.user_id == user.id).first()
     if post is None:
         raise HTTPException(status_code=404, detail="Post not found")
+    # Remove all post-owned records before deleting the parent post.
+    # Keep this explicit because the existing database has no ON DELETE cascades.
+    db.query(PostRecommendationFeedback).filter(
+        PostRecommendationFeedback.post_id == post_id
+    ).delete(synchronize_session=False)
     db.query(PostMedia).filter(PostMedia.post_id == post_id).delete(synchronize_session=False)
     db.query(PostLike).filter(PostLike.post_id == post_id).delete(synchronize_session=False)
     db.query(PostComment).filter(PostComment.post_id == post_id).delete(synchronize_session=False)
