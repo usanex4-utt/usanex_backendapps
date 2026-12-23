@@ -2547,3 +2547,22 @@ class PostRecommendationFeedback(Base):
         UniqueConstraint("post_id", "user_id", name="uq_post_recommendation_feedback_user"),
         Index("ix_post_recommendation_feedback_user", "user_id", "feedback"),
     )
+
+
+# =========================================================
+# POST REPORTS
+# =========================================================
+
+class PostReport(Base):
+    __tablename__ = "post_reports"
+
+    id = Column(Integer, primary_key=True, index=True)
+    post_id = Column(Integer, index=True, nullable=False)
+    user_id = Column(Integer, index=True, nullable=False)
+    reason = Column(String(100), nullable=False)
+    description = Column(Text, nullable=True)
+    created_at = Column(DateTime, index=True, nullable=False, default=utcnow)
+
+    __table_args__ = (
+        Index("ix_post_reports_post_created", "post_id", "created_at"),
+    )

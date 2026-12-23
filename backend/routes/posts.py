@@ -10,7 +10,7 @@ from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
 from ..database.database import get_db
-from ..database.models import Post, PostMedia, PostLike, PostComment, PostInteraction, PostRecommendationFeedback, User, UserConnection, UserFollow
+from ..database.models import Post, PostMedia, PostLike, PostComment, PostInteraction, PostRecommendationFeedback, PostReport, User, UserConnection, UserFollow
 from ..services.uploadthing_service import upload_media
 from .auth import get_current_user_from_request
 
@@ -35,6 +35,11 @@ class CommentBody(BaseModel):
 
 class RecommendationFeedbackBody(BaseModel):
     feedback: str = Field(pattern="^(interested|not_interested|none)$")
+
+
+class PostReportBody(BaseModel):
+    reason: str = Field(min_length=1, max_length=100)
+    description: Optional[str] = Field(default=None, max_length=2000)
 
 
 def _require_user(user):
@@ -132,6 +137,14 @@ def _serialize_many(posts, db, viewer_id):
         for owner in db.query(User).filter(User.id.in_(owner_ids)).all()
     }
 
+    following_ids = {
+        following_id
+        for (following_id,) in db.query(UserFollow.following_id).filter(
+            UserFollow.follower_id == viewer_id,
+            UserFollow.following_id.in_(owner_ids),
+        ).all()
+    }
+
     serialized = []
     for post in posts:
         media = media_by_post.get(post.id, [])
@@ -139,9 +152,12 @@ def _serialize_many(posts, db, viewer_id):
         serialized.append({
             "id": post.id,
             "user_id": post.user_id,
+            "author_user_id": owner.user_id if owner and owner.user_id else str(post.user_id),
+            "is_own_post": post.user_id == viewer_id,
             "username": owner.username if owner else "",
             "name": owner.name if owner else "",
             "profile_photo": owner.profile_photo if owner else None,
+            "is_following": post.user_id in following_ids,
             "caption": post.content or "",
             "content": post.content or "",
             "media": [
@@ -640,6 +656,51 @@ async def set_post_recommendation_feedback(
     return {"success": True, "post_id": post_id, "feedback": None if body.feedback == "none" else body.feedback}
 
 
+@router.post("/{post_id}/report")
+async def report_post(
+    post_id: int,
+    body: PostReportBody,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = _require_user(await get_current_user_from_request(request=request, db=db))
+    post = db.query(Post).filter(Post.id == post_id).first()
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found")
+    if post.user_id == user.id:
+        raise HTTPException(status_code=400, detail="You cannot report your own post")
+
+    owner = db.query(User).filter(User.id == post.user_id).first()
+    connected = db.query(UserConnection.id).filter(
+        UserConnection.status == "connected",
+        or_(
+            (UserConnection.user_one_id == user.id) & (UserConnection.user_two_id == post.user_id),
+            (UserConnection.user_one_id == post.user_id) & (UserConnection.user_two_id == user.id),
+        ),
+    ).first() is not None
+    if (
+        owner is None
+        or post.visibility == "private"
+        or (post.visibility == "connections" and not connected)
+        or (bool(owner.is_private) and not connected)
+    ):
+        raise HTTPException(status_code=403, detail="You cannot report this post")
+
+    reason = body.reason.strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="Report reason is required")
+    report = PostReport(
+        post_id=post_id,
+        user_id=user.id,
+        reason=reason,
+        description=body.description.strip() if body.description else None,
+    )
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+    return {"success": True, "message": "Post reported successfully", "report_id": report.id}
+
+
 @router.delete("/{post_id}")
 async def delete_post(post_id: int, request: Request, db: Session = Depends(get_db)):
     user = _require_user(await get_current_user_from_request(request=request, db=db))
@@ -650,6 +711,9 @@ async def delete_post(post_id: int, request: Request, db: Session = Depends(get_
     # Keep this explicit because the existing database has no ON DELETE cascades.
     db.query(PostRecommendationFeedback).filter(
         PostRecommendationFeedback.post_id == post_id
+    ).delete(synchronize_session=False)
+    db.query(PostReport).filter(
+        PostReport.post_id == post_id
     ).delete(synchronize_session=False)
     db.query(PostMedia).filter(PostMedia.post_id == post_id).delete(synchronize_session=False)
     db.query(PostLike).filter(PostLike.post_id == post_id).delete(synchronize_session=False)
