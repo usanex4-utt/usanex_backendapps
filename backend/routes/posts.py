@@ -43,40 +43,130 @@ def _require_user(user):
     return user
 
 
-def _serialize(post, db, viewer_id):
-    media = db.query(PostMedia).filter(PostMedia.post_id == post.id).order_by(PostMedia.position.asc()).all()
-    like_count = db.query(PostLike).filter(PostLike.post_id == post.id).count()
-    comment_count = db.query(PostComment).filter(PostComment.post_id == post.id).count()
-    liked = db.query(PostLike.id).filter(PostLike.post_id == post.id, PostLike.user_id == viewer_id).first() is not None
-    saved = db.query(PostInteraction.id).filter(PostInteraction.post_id == post.id, PostInteraction.user_id == viewer_id, PostInteraction.action == "save").first() is not None
-    reposted = db.query(PostInteraction.id).filter(PostInteraction.post_id == post.id, PostInteraction.user_id == viewer_id, PostInteraction.action == "repost").first() is not None
-    share_count = db.query(PostInteraction.id).filter(PostInteraction.post_id == post.id, PostInteraction.action == "share").count()
-    repost_count = db.query(PostInteraction.id).filter(PostInteraction.post_id == post.id, PostInteraction.action == "repost").count()
-    recommendation_feedback = db.query(PostRecommendationFeedback.feedback).filter(PostRecommendationFeedback.post_id == post.id, PostRecommendationFeedback.user_id == viewer_id).scalar()
-    owner = db.query(User).filter(User.id == post.user_id).first()
-    return {
-        "id": post.id,
-        "user_id": post.user_id,
-        "username": owner.username if owner else "",
-        "name": owner.name if owner else "",
-        "profile_photo": owner.profile_photo if owner else None,
-        "caption": post.content or "",
-        "content": post.content or "",
-        "media": [{"url": m.media_url, "type": m.media_type, "position": m.position} for m in media],
-        "media_url": media[0].media_url if media else (post.media_url or ""),
-        "media_type": post.media_type,
-        "visibility": post.visibility,
-        "like_count": like_count,
-        "comment_count": comment_count,
-        "is_liked": liked,
-        "is_saved": saved,
-        "is_reposted": reposted,
-        "share_count": share_count,
-        "repost_count": repost_count,
-        "recommendation_feedback": recommendation_feedback,
-        "created_at": post.created_at.isoformat() if post.created_at else None,
+def _serialize_many(posts, db, viewer_id):
+    """Serialize a page of posts with batched queries instead of per-post queries."""
+    if not posts:
+        return []
+
+    post_ids = [post.id for post in posts]
+    owner_ids = {post.user_id for post in posts}
+
+    media_by_post = {}
+    for media in (
+        db.query(PostMedia)
+        .filter(PostMedia.post_id.in_(post_ids))
+        .order_by(PostMedia.post_id.asc(), PostMedia.position.asc())
+        .all()
+    ):
+        media_by_post.setdefault(media.post_id, []).append(media)
+
+    like_counts = {
+        post_id: count
+        for post_id, count in (
+            db.query(PostLike.post_id, func.count(PostLike.id))
+            .filter(PostLike.post_id.in_(post_ids))
+            .group_by(PostLike.post_id)
+            .all()
+        )
+    }
+    comment_counts = {
+        post_id: count
+        for post_id, count in (
+            db.query(PostComment.post_id, func.count(PostComment.id))
+            .filter(PostComment.post_id.in_(post_ids))
+            .group_by(PostComment.post_id)
+            .all()
+        )
     }
 
+    interaction_counts = {}
+    for post_id, action, count in (
+        db.query(
+            PostInteraction.post_id,
+            PostInteraction.action,
+            func.count(PostInteraction.id),
+        )
+        .filter(
+            PostInteraction.post_id.in_(post_ids),
+            PostInteraction.action.in_(["share", "repost"]),
+        )
+        .group_by(PostInteraction.post_id, PostInteraction.action)
+        .all()
+    ):
+        interaction_counts[(post_id, action)] = count
+
+    liked_ids = {
+        post_id
+        for (post_id,) in db.query(PostLike.post_id)
+        .filter(PostLike.post_id.in_(post_ids), PostLike.user_id == viewer_id)
+        .all()
+    }
+    viewer_actions = {
+        (post_id, action)
+        for post_id, action in (
+            db.query(PostInteraction.post_id, PostInteraction.action)
+            .filter(
+                PostInteraction.post_id.in_(post_ids),
+                PostInteraction.user_id == viewer_id,
+                PostInteraction.action.in_(["save", "repost"]),
+            )
+            .all()
+        )
+    }
+    feedback_by_post = {
+        post_id: feedback
+        for post_id, feedback in (
+            db.query(
+                PostRecommendationFeedback.post_id,
+                PostRecommendationFeedback.feedback,
+            )
+            .filter(
+                PostRecommendationFeedback.post_id.in_(post_ids),
+                PostRecommendationFeedback.user_id == viewer_id,
+            )
+            .all()
+        )
+    }
+    owners = {
+        owner.id: owner
+        for owner in db.query(User).filter(User.id.in_(owner_ids)).all()
+    }
+
+    serialized = []
+    for post in posts:
+        media = media_by_post.get(post.id, [])
+        owner = owners.get(post.user_id)
+        serialized.append({
+            "id": post.id,
+            "user_id": post.user_id,
+            "username": owner.username if owner else "",
+            "name": owner.name if owner else "",
+            "profile_photo": owner.profile_photo if owner else None,
+            "caption": post.content or "",
+            "content": post.content or "",
+            "media": [
+                {"url": item.media_url, "type": item.media_type, "position": item.position}
+                for item in media
+            ],
+            "media_url": media[0].media_url if media else (post.media_url or ""),
+            "media_type": post.media_type,
+            "visibility": post.visibility,
+            "like_count": like_counts.get(post.id, 0),
+            "comment_count": comment_counts.get(post.id, 0),
+            "is_liked": post.id in liked_ids,
+            "is_saved": (post.id, "save") in viewer_actions,
+            "is_reposted": (post.id, "repost") in viewer_actions,
+            "share_count": interaction_counts.get((post.id, "share"), 0),
+            "repost_count": interaction_counts.get((post.id, "repost"), 0),
+            "recommendation_feedback": feedback_by_post.get(post.id),
+            "created_at": post.created_at.isoformat() if post.created_at else None,
+        })
+    return serialized
+
+
+def _serialize(post, db, viewer_id):
+    """Compatibility wrapper for single-post responses."""
+    return _serialize_many([post], db, viewer_id)[0]
 
 @router.post("/upload")
 async def upload_post_media(
@@ -351,7 +441,7 @@ async def posts_feed(
     return {
         "success": True,
         "feed_type": feed_type,
-        "posts": [_serialize(post, db, user.id) for post in rows],
+        "posts": _serialize_many(rows, db, user.id),
     }
 
 
