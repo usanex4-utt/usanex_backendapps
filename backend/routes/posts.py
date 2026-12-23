@@ -6,11 +6,11 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import case, or_
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
 from ..database.database import get_db
-from ..database.models import Post, PostMedia, PostLike, PostComment, User, UserConnection, UserFollow
+from ..database.models import Post, PostMedia, PostLike, PostComment, PostInteraction, User, UserConnection, UserFollow
 from ..services.uploadthing_service import upload_media
 from .auth import get_current_user_from_request
 
@@ -202,9 +202,34 @@ async def posts_feed(
         else_=0,
     )
 
+    # Learn creator affinity from this viewer's own post interactions.
+    # Relationship tier remains the primary ordering signal.
+    affinity = (
+        db.query(
+            Post.user_id.label("creator_id"),
+            func.sum(
+                case(
+                    (PostInteraction.action == "like", 1),
+                    (PostInteraction.action == "comment", 2),
+                    (PostInteraction.action == "share", 3),
+                    (PostInteraction.action == "save", 4),
+                    (PostInteraction.action == "repost", 3),
+                    else_=0,
+                )
+            ).label("score"),
+        )
+        .join(PostInteraction, PostInteraction.post_id == Post.id)
+        .filter(PostInteraction.user_id == user.id)
+        .group_by(Post.user_id)
+        .subquery()
+    )
+    affinity_score = func.coalesce(affinity.c.score, 0)
+
     rows = (
-        query.order_by(
+        query.outerjoin(affinity, affinity.c.creator_id == Post.user_id)
+        .order_by(
             relationship_rank.desc(),
+            affinity_score.desc(),
             Post.created_at.desc(),
             Post.id.desc(),
         )
@@ -258,9 +283,20 @@ async def toggle_post_like(post_id: int, request: Request, db: Session = Depends
     existing = db.query(PostLike).filter(PostLike.post_id == post_id, PostLike.user_id == user.id).first()
     if existing:
         db.delete(existing)
+        db.query(PostInteraction).filter(
+            PostInteraction.post_id == post_id,
+            PostInteraction.user_id == user.id,
+            PostInteraction.action == "like",
+        ).delete(synchronize_session=False)
         liked = False
     else:
         db.add(PostLike(post_id=post_id, user_id=user.id))
+        if not db.query(PostInteraction.id).filter(
+            PostInteraction.post_id == post_id,
+            PostInteraction.user_id == user.id,
+            PostInteraction.action == "like",
+        ).first():
+            db.add(PostInteraction(post_id=post_id, user_id=user.id, action="like"))
         liked = True
     db.commit()
     count = db.query(PostLike).filter(PostLike.post_id == post_id).count()
@@ -293,9 +329,49 @@ async def add_post_comment(post_id: int, body: CommentBody, request: Request, db
         raise HTTPException(status_code=404, detail="Parent comment not found")
     comment = PostComment(post_id=post_id, user_id=user.id, parent_id=body.parent_id, content=content)
     db.add(comment)
+    if not db.query(PostInteraction.id).filter(
+        PostInteraction.post_id == post_id,
+        PostInteraction.user_id == user.id,
+        PostInteraction.action == "comment",
+    ).first():
+        db.add(PostInteraction(post_id=post_id, user_id=user.id, action="comment"))
     db.commit()
     db.refresh(comment)
     return {"success": True, "comment": {"id": comment.id, "post_id": post_id, "user_id": user.id, "parent_id": comment.parent_id, "content": comment.content, "created_at": comment.created_at.isoformat()}}
+
+
+@router.post("/{post_id}/interaction/{action}")
+async def track_post_interaction(
+    post_id: int,
+    action: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = _require_user(await get_current_user_from_request(request=request, db=db))
+    action = (action or "").strip().lower()
+    if action not in {"share", "save", "repost"}:
+        raise HTTPException(status_code=400, detail="Invalid post interaction")
+    post = db.query(Post).filter(Post.id == post_id).first()
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    existing = db.query(PostInteraction).filter(
+        PostInteraction.post_id == post_id,
+        PostInteraction.user_id == user.id,
+        PostInteraction.action == action,
+    ).first()
+
+    if action in {"save", "repost"} and existing:
+        db.delete(existing)
+        active = False
+    elif existing:
+        active = True
+    else:
+        db.add(PostInteraction(post_id=post_id, user_id=user.id, action=action))
+        active = True
+
+    db.commit()
+    return {"success": True, "action": action, "active": active}
 
 
 @router.delete("/{post_id}")
