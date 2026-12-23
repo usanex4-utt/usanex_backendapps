@@ -472,7 +472,7 @@ async def user_posts(
         if not is_connected(db, viewer.id, owner.id):
             raise HTTPException(status_code=403, detail="This account is private")
     rows = db.query(Post).filter(Post.user_id == owner.id).order_by(Post.created_at.desc(), Post.id.desc()).all()
-    return {"success": True, "posts": [_serialize(p, db, viewer.id) for p in rows]}
+    return {"success": True, "posts": _serialize_many(rows, db, viewer.id)}
 
 
 @router.post("/{post_id}/like")
