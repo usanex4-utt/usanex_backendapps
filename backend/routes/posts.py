@@ -230,13 +230,26 @@ async def posts_feed(
 
     # Learn creator affinity from this viewer's own post interactions.
     # Relationship tier remains the primary ordering signal.
-    affinity = (
+    # Use legacy Like/Comment tables so existing user activity is learned too.
+    like_affinity = (
+        db.query(Post.user_id.label("creator_id"), func.count(PostLike.id).label("score"))
+        .join(PostLike, PostLike.post_id == Post.id)
+        .filter(PostLike.user_id == user.id)
+        .group_by(Post.user_id)
+        .subquery()
+    )
+    comment_affinity = (
+        db.query(Post.user_id.label("creator_id"), func.count(PostComment.id).label("score"))
+        .join(PostComment, PostComment.post_id == Post.id)
+        .filter(PostComment.user_id == user.id)
+        .group_by(Post.user_id)
+        .subquery()
+    )
+    action_affinity = (
         db.query(
             Post.user_id.label("creator_id"),
             func.sum(
                 case(
-                    (PostInteraction.action == "like", 1),
-                    (PostInteraction.action == "comment", 2),
                     (PostInteraction.action == "share", 3),
                     (PostInteraction.action == "save", 4),
                     (PostInteraction.action == "repost", 3),
@@ -245,14 +258,23 @@ async def posts_feed(
             ).label("score"),
         )
         .join(PostInteraction, PostInteraction.post_id == Post.id)
-        .filter(PostInteraction.user_id == user.id)
+        .filter(
+            PostInteraction.user_id == user.id,
+            PostInteraction.action.in_(["share", "save", "repost"]),
+        )
         .group_by(Post.user_id)
         .subquery()
     )
-    affinity_score = func.coalesce(affinity.c.score, 0)
+    affinity_score = (
+        func.coalesce(like_affinity.c.score, 0)
+        + 2 * func.coalesce(comment_affinity.c.score, 0)
+        + func.coalesce(action_affinity.c.score, 0)
+    )
 
     rows = (
-        query.outerjoin(affinity, affinity.c.creator_id == Post.user_id)
+        query.outerjoin(like_affinity, like_affinity.c.creator_id == Post.user_id)
+        .outerjoin(comment_affinity, comment_affinity.c.creator_id == Post.user_id)
+        .outerjoin(action_affinity, action_affinity.c.creator_id == Post.user_id)
         .order_by(
             relationship_rank.desc(),
             case((Post.id.in_(interested_ids), 1), else_=0).desc(),
