@@ -362,6 +362,22 @@ async def track_post_interaction(
     post = db.query(Post).filter(Post.id == post_id).first()
     if post is None:
         raise HTTPException(status_code=404, detail="Post not found")
+    if post.user_id != user.id:
+        owner = db.query(User).filter(User.id == post.user_id).first()
+        connected = db.query(UserConnection.id).filter(
+            UserConnection.status == "connected",
+            or_(
+                (UserConnection.user_one_id == user.id) & (UserConnection.user_two_id == post.user_id),
+                (UserConnection.user_one_id == post.user_id) & (UserConnection.user_two_id == user.id),
+            ),
+        ).first() is not None
+        if (
+            owner is None
+            or post.visibility == "private"
+            or (post.visibility == "connections" and not connected)
+            or (bool(owner.is_private) and not connected)
+        ):
+            raise HTTPException(status_code=403, detail="You cannot interact with this post")
 
     existing = db.query(PostInteraction).filter(
         PostInteraction.post_id == post_id,
