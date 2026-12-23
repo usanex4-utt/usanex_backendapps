@@ -137,6 +137,14 @@ def _serialize_many(posts, db, viewer_id):
         for owner in db.query(User).filter(User.id.in_(owner_ids)).all()
     }
 
+    following_ids = {
+        following_id
+        for (following_id,) in db.query(UserFollow.following_id).filter(
+            UserFollow.follower_id == viewer_id,
+            UserFollow.following_id.in_(owner_ids),
+        ).all()
+    }
+
     serialized = []
     for post in posts:
         media = media_by_post.get(post.id, [])
@@ -149,6 +157,7 @@ def _serialize_many(posts, db, viewer_id):
             "username": owner.username if owner else "",
             "name": owner.name if owner else "",
             "profile_photo": owner.profile_photo if owner else None,
+            "is_following": post.user_id in following_ids,
             "caption": post.content or "",
             "content": post.content or "",
             "media": [
