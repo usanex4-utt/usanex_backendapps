@@ -6,10 +6,11 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
+from sqlalchemy import case, or_
 from sqlalchemy.orm import Session
 
 from ..database.database import get_db
-from ..database.models import Post, PostMedia, PostLike, PostComment, User
+from ..database.models import Post, PostMedia, PostLike, PostComment, User, UserConnection, UserFollow
 from ..services.uploadthing_service import upload_media
 from .auth import get_current_user_from_request
 
@@ -144,20 +145,78 @@ async def posts_feed(
     request: Request,
     limit: int = 30,
     offset: int = 0,
+    feed_type: str = "for_you",
     db: Session = Depends(get_db),
 ):
+    """
+    Post-only feed ranking. This endpoint is not used by the Home or Reels feeds.
+    Relationship priority: connected > following > follower > other public creators.
+    """
     user = _require_user(await get_current_user_from_request(request=request, db=db))
     limit = max(1, min(limit, 50))
+    offset = max(0, offset)
+    feed_type = (feed_type or "for_you").strip().lower()
+    if feed_type not in {"following", "for_you"}:
+        raise HTTPException(status_code=400, detail="Invalid post feed type")
+
+    connected_ids = {
+        row[0] for row in db.query(
+            case(
+                (UserConnection.user_one_id == user.id, UserConnection.user_two_id),
+                else_=UserConnection.user_one_id,
+            )
+        ).filter(
+            UserConnection.status == "connected",
+            or_(UserConnection.user_one_id == user.id, UserConnection.user_two_id == user.id),
+        ).all()
+    }
+    following_ids = {
+        row[0] for row in db.query(UserFollow.following_id)
+        .filter(UserFollow.follower_id == user.id).all()
+    }
+    follower_ids = {
+        row[0] for row in db.query(UserFollow.follower_id)
+        .filter(UserFollow.following_id == user.id).all()
+    }
+
+    relationship_ids = connected_ids | following_ids | follower_ids | {user.id}
+
+    # Per-post visibility plus private-account access is checked before ranking.
+    visible_posts = or_(
+        Post.user_id == user.id,
+        (
+            (Post.visibility == "public")
+            & ((User.is_private == False) | Post.user_id.in_(connected_ids))
+        ),
+        (Post.visibility == "connections") & Post.user_id.in_(connected_ids),
+    )
+
+    query = db.query(Post).join(User, User.id == Post.user_id).filter(visible_posts)
+    if feed_type == "following":
+        query = query.filter(Post.user_id.in_(relationship_ids))
+
+    relationship_rank = case(
+        (Post.user_id.in_(connected_ids), 3),
+        (Post.user_id.in_(following_ids), 2),
+        (Post.user_id.in_(follower_ids), 1),
+        else_=0,
+    )
+
     rows = (
-        db.query(Post)
-        .join(User, User.id == Post.user_id)
-        .filter((Post.visibility == "public") | (Post.user_id == user.id))
-        .order_by(Post.created_at.desc(), Post.id.desc())
-        .offset(max(0, offset))
+        query.order_by(
+            relationship_rank.desc(),
+            Post.created_at.desc(),
+            Post.id.desc(),
+        )
+        .offset(offset)
         .limit(limit)
         .all()
     )
-    return {"success": True, "posts": [_serialize(p, db, user.id) for p in rows]}
+    return {
+        "success": True,
+        "feed_type": feed_type,
+        "posts": [_serialize(post, db, user.id) for post in rows],
+    }
 
 
 @router.get("/mine")
