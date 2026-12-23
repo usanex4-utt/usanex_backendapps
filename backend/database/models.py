@@ -2527,3 +2527,23 @@ class PostInteraction(Base):
         Index("ix_post_interactions_user_action", "user_id", "action"),
         Index("ix_post_interactions_post_action", "post_id", "action"),
     )
+
+
+# =========================================================
+# POST RECOMMENDATION FEEDBACK
+# =========================================================
+
+class PostRecommendationFeedback(Base):
+    __tablename__ = "post_recommendation_feedback"
+
+    id = Column(Integer, primary_key=True, index=True)
+    post_id = Column(Integer, index=True, nullable=False)
+    user_id = Column(Integer, index=True, nullable=False)
+    feedback = Column(String(20), nullable=False)
+    created_at = Column(DateTime, nullable=False, default=utcnow)
+    updated_at = Column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("post_id", "user_id", name="uq_post_recommendation_feedback_user"),
+        Index("ix_post_recommendation_feedback_user", "user_id", "feedback"),
+    )
