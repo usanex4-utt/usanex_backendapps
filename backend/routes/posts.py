@@ -144,7 +144,8 @@ def _serialize_many(posts, db, viewer_id):
         serialized.append({
             "id": post.id,
             "user_id": owner.user_id if owner and owner.user_id else str(post.user_id),
-            "id": post.user_id,
+            "author_id": post.user_id,
+            "is_own_post": post.user_id == viewer_id,
             "username": owner.username if owner else "",
             "name": owner.name if owner else "",
             "profile_photo": owner.profile_photo if owner else None,
