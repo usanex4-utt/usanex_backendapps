@@ -179,7 +179,7 @@ async def posts_feed(
         .filter(UserFollow.following_id == user.id).all()
     }
 
-    relationship_ids = connected_ids | following_ids | follower_ids | {user.id}
+    relationship_ids = connected_ids | following_ids | follower_ids
 
     # Per-post visibility plus private-account access is checked before ranking.
     visible_posts = or_(
