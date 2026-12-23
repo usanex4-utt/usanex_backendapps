@@ -265,6 +265,22 @@ async def posts_feed(
         .group_by(Post.user_id)
         .subquery()
     )
+    feedback_affinity = (
+        db.query(
+            Post.user_id.label("creator_id"),
+            func.sum(
+                case(
+                    (PostRecommendationFeedback.feedback == "interested", 1),
+                    (PostRecommendationFeedback.feedback == "not_interested", -1),
+                    else_=0,
+                )
+            ).label("score"),
+        )
+        .join(PostRecommendationFeedback, PostRecommendationFeedback.post_id == Post.id)
+        .filter(PostRecommendationFeedback.user_id == user.id)
+        .group_by(Post.user_id)
+        .subquery()
+    )
     affinity_score = (
         func.coalesce(like_affinity.c.score, 0)
         + 2 * func.coalesce(comment_affinity.c.score, 0)
@@ -275,8 +291,10 @@ async def posts_feed(
         query.outerjoin(like_affinity, like_affinity.c.creator_id == Post.user_id)
         .outerjoin(comment_affinity, comment_affinity.c.creator_id == Post.user_id)
         .outerjoin(action_affinity, action_affinity.c.creator_id == Post.user_id)
+        .outerjoin(feedback_affinity, feedback_affinity.c.creator_id == Post.user_id)
         .order_by(
             relationship_rank.desc(),
+            func.coalesce(feedback_affinity.c.score, 0).desc(),
             case((Post.id.in_(interested_ids), 1), else_=0).desc(),
             affinity_score.desc(),
             Post.created_at.desc(),
