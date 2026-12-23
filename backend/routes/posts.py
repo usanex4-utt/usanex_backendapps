@@ -19,7 +19,7 @@ router = APIRouter(prefix="/api/posts", tags=["posts"])
 
 MAX_MEDIA_ITEMS = 10
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
-ALLOWED_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif", "video/mp4", "video/quicktime", "video/webm"}
+ALLOWED_TYPES = {"image/jpeg", "image/png", "image/webp"}
 
 
 class PostCreateBody(BaseModel):
@@ -86,7 +86,7 @@ async def upload_post_media(
     _require_user(current_user)
     content_type = (file.content_type or "").lower()
     if content_type not in ALLOWED_TYPES:
-        raise HTTPException(status_code=415, detail="Only supported image and video files are allowed")
+        raise HTTPException(status_code=415, detail="Posts support JPG, PNG and WebP photos only")
     suffix = os.path.splitext(file.filename or "")[1][:12] or ".bin"
     temp_path = None
     size = 0
@@ -102,9 +102,18 @@ async def upload_post_media(
                     raise HTTPException(status_code=413, detail="Each media file must be 50 MB or smaller")
                 temp.write(chunk)
         if size == 0:
-            raise HTTPException(status_code=400, detail="Empty media file")
+            raise HTTPException(status_code=400, detail="Empty photo file")
+        with open(temp_path, "rb") as uploaded_file:
+            signature = uploaded_file.read(12)
+        valid_signature = (
+            (content_type == "image/jpeg" and signature.startswith(b"\\xff\\xd8\\xff"))
+            or (content_type == "image/png" and signature.startswith(b"\\x89PNG\\r\\n\\x1a\\n"))
+            or (content_type == "image/webp" and signature.startswith(b"RIFF") and signature[8:12] == b"WEBP")
+        )
+        if not valid_signature:
+            raise HTTPException(status_code=415, detail="The selected file is not a valid JPG, PNG or WebP photo")
         result = await upload_media(temp_path, file.filename or f"post-{current_user.id}{suffix}", content_type)
-        return {"success": True, "url": result.get("url"), "file_key": result.get("fileKey"), "media_type": "video" if content_type.startswith("video/") else "image"}
+        return {"success": True, "url": result.get("url"), "file_key": result.get("fileKey"), "media_type": "image"}
     except HTTPException:
         raise
     except Exception as exc:
@@ -124,14 +133,14 @@ async def create_post(
 ):
     user = _require_user(await get_current_user_from_request(request=request, db=db))
     if len(body.media) > MAX_MEDIA_ITEMS:
-        raise HTTPException(status_code=400, detail="A post can contain up to 10 photos/videos")
+        raise HTTPException(status_code=400, detail="A post can contain up to 10 photos")
     if not body.media and not (body.caption or "").strip():
-        raise HTTPException(status_code=400, detail="Add a photo, video or caption")
+        raise HTTPException(status_code=400, detail="Add a photo or caption")
     if body.visibility not in {"public", "private", "connections"}:
         raise HTTPException(status_code=400, detail="Invalid post visibility")
     for item in body.media:
-        if not item.get("url") or item.get("type") not in {"image", "video"}:
-            raise HTTPException(status_code=400, detail="Invalid media item")
+        if not item.get("url") or item.get("type") != "image":
+            raise HTTPException(status_code=400, detail="Posts accept photo media only")
     post = Post(
         user_id=user.id,
         content=(body.caption or "").strip() or None,
@@ -281,10 +290,41 @@ async def posts_feed(
         .group_by(Post.user_id)
         .subquery()
     )
+    # Per-post popularity is a secondary signal after relationship and user affinity.
+    post_like_popularity = (
+        db.query(PostLike.post_id.label("post_id"), func.count(PostLike.id).label("score"))
+        .group_by(PostLike.post_id)
+        .subquery()
+    )
+    post_comment_popularity = (
+        db.query(PostComment.post_id.label("post_id"), func.count(PostComment.id).label("score"))
+        .group_by(PostComment.post_id)
+        .subquery()
+    )
+    post_action_popularity = (
+        db.query(
+            PostInteraction.post_id.label("post_id"),
+            func.sum(case(
+                (PostInteraction.action == "share", 3),
+                (PostInteraction.action == "save", 4),
+                (PostInteraction.action == "repost", 3),
+                else_=0,
+            )).label("score"),
+        )
+        .filter(PostInteraction.action.in_(["share", "save", "repost"]))
+        .group_by(PostInteraction.post_id)
+        .subquery()
+    )
     affinity_score = (
         func.coalesce(like_affinity.c.score, 0)
         + 2 * func.coalesce(comment_affinity.c.score, 0)
         + func.coalesce(action_affinity.c.score, 0)
+        + func.coalesce(feedback_affinity.c.score, 0)
+    )
+    popularity_score = (
+        func.coalesce(post_like_popularity.c.score, 0)
+        + 2 * func.coalesce(post_comment_popularity.c.score, 0)
+        + func.coalesce(post_action_popularity.c.score, 0)
     )
 
     rows = (
@@ -292,11 +332,15 @@ async def posts_feed(
         .outerjoin(comment_affinity, comment_affinity.c.creator_id == Post.user_id)
         .outerjoin(action_affinity, action_affinity.c.creator_id == Post.user_id)
         .outerjoin(feedback_affinity, feedback_affinity.c.creator_id == Post.user_id)
+        .outerjoin(post_like_popularity, post_like_popularity.c.post_id == Post.id)
+        .outerjoin(post_comment_popularity, post_comment_popularity.c.post_id == Post.id)
+        .outerjoin(post_action_popularity, post_action_popularity.c.post_id == Post.id)
         .order_by(
             relationship_rank.desc(),
             func.coalesce(feedback_affinity.c.score, 0).desc(),
             case((Post.id.in_(interested_ids), 1), else_=0).desc(),
             affinity_score.desc(),
+            popularity_score.desc(),
             Post.created_at.desc(),
             Post.id.desc(),
         )
