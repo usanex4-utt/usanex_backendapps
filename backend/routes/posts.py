@@ -10,7 +10,7 @@ from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
 from ..database.database import get_db
-from ..database.models import Post, PostMedia, PostLike, PostComment, PostInteraction, User, UserConnection, UserFollow
+from ..database.models import Post, PostMedia, PostLike, PostComment, PostInteraction, PostRecommendationFeedback, User, UserConnection, UserFollow
 from ..services.uploadthing_service import upload_media
 from .auth import get_current_user_from_request
 
@@ -33,6 +33,10 @@ class CommentBody(BaseModel):
     parent_id: Optional[int] = None
 
 
+class RecommendationFeedbackBody(BaseModel):
+    feedback: str = Field(pattern="^(interested|not_interested|none)$")
+
+
 def _require_user(user):
     if user is None:
         raise HTTPException(status_code=401, detail="Login required")
@@ -48,6 +52,7 @@ def _serialize(post, db, viewer_id):
     reposted = db.query(PostInteraction.id).filter(PostInteraction.post_id == post.id, PostInteraction.user_id == viewer_id, PostInteraction.action == "repost").first() is not None
     share_count = db.query(PostInteraction.id).filter(PostInteraction.post_id == post.id, PostInteraction.action == "share").count()
     repost_count = db.query(PostInteraction.id).filter(PostInteraction.post_id == post.id, PostInteraction.action == "repost").count()
+    recommendation_feedback = db.query(PostRecommendationFeedback.feedback).filter(PostRecommendationFeedback.post_id == post.id, PostRecommendationFeedback.user_id == viewer_id).scalar()
     owner = db.query(User).filter(User.id == post.user_id).first()
     return {
         "id": post.id,
@@ -68,6 +73,7 @@ def _serialize(post, db, viewer_id):
         "is_reposted": reposted,
         "share_count": share_count,
         "repost_count": repost_count,
+        "recommendation_feedback": recommendation_feedback,
         "created_at": post.created_at.isoformat() if post.created_at else None,
     }
 
@@ -200,6 +206,18 @@ async def posts_feed(
     )
 
     query = db.query(Post).join(User, User.id == Post.user_id).filter(visible_posts)
+
+    # Explicit negative feedback removes that individual post from this viewer's feed.
+    not_interested_ids = db.query(PostRecommendationFeedback.post_id).filter(
+        PostRecommendationFeedback.user_id == user.id,
+        PostRecommendationFeedback.feedback == "not_interested",
+    )
+    query = query.filter(~Post.id.in_(not_interested_ids))
+
+    interested_ids = db.query(PostRecommendationFeedback.post_id).filter(
+        PostRecommendationFeedback.user_id == user.id,
+        PostRecommendationFeedback.feedback == "interested",
+    )
     if feed_type == "following":
         query = query.filter(Post.user_id.in_(relationship_ids))
 
@@ -237,6 +255,7 @@ async def posts_feed(
         query.outerjoin(affinity, affinity.c.creator_id == Post.user_id)
         .order_by(
             relationship_rank.desc(),
+            case((Post.id.in_(interested_ids), 1), else_=0).desc(),
             affinity_score.desc(),
             Post.created_at.desc(),
             Post.id.desc(),
@@ -396,6 +415,53 @@ async def track_post_interaction(
 
     db.commit()
     return {"success": True, "action": action, "active": active}
+
+
+@router.post("/{post_id}/recommendation-feedback")
+async def set_post_recommendation_feedback(
+    post_id: int,
+    body: RecommendationFeedbackBody,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    user = _require_user(await get_current_user_from_request(request=request, db=db))
+    post = db.query(Post).filter(Post.id == post_id).first()
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found")
+
+    owner = db.query(User).filter(User.id == post.user_id).first()
+    connected = db.query(UserConnection.id).filter(
+        UserConnection.status == "connected",
+        or_(
+            (UserConnection.user_one_id == user.id) & (UserConnection.user_two_id == post.user_id),
+            (UserConnection.user_one_id == post.user_id) & (UserConnection.user_two_id == user.id),
+        ),
+    ).first() is not None
+    if post.user_id != user.id and (
+        owner is None
+        or post.visibility == "private"
+        or (post.visibility == "connections" and not connected)
+        or (bool(owner.is_private) and not connected)
+    ):
+        raise HTTPException(status_code=403, detail="You cannot give feedback on this post")
+
+    existing = db.query(PostRecommendationFeedback).filter(
+        PostRecommendationFeedback.post_id == post_id,
+        PostRecommendationFeedback.user_id == user.id,
+    ).first()
+    if body.feedback == "none":
+        if existing:
+            db.delete(existing)
+    elif existing:
+        existing.feedback = body.feedback
+    else:
+        db.add(PostRecommendationFeedback(
+            post_id=post_id,
+            user_id=user.id,
+            feedback=body.feedback,
+        ))
+    db.commit()
+    return {"success": True, "post_id": post_id, "feedback": None if body.feedback == "none" else body.feedback}
 
 
 @router.delete("/{post_id}")
