@@ -44,6 +44,10 @@ def _serialize(post, db, viewer_id):
     like_count = db.query(PostLike).filter(PostLike.post_id == post.id).count()
     comment_count = db.query(PostComment).filter(PostComment.post_id == post.id).count()
     liked = db.query(PostLike.id).filter(PostLike.post_id == post.id, PostLike.user_id == viewer_id).first() is not None
+    saved = db.query(PostInteraction.id).filter(PostInteraction.post_id == post.id, PostInteraction.user_id == viewer_id, PostInteraction.action == "save").first() is not None
+    reposted = db.query(PostInteraction.id).filter(PostInteraction.post_id == post.id, PostInteraction.user_id == viewer_id, PostInteraction.action == "repost").first() is not None
+    share_count = db.query(PostInteraction.id).filter(PostInteraction.post_id == post.id, PostInteraction.action == "share").count()
+    repost_count = db.query(PostInteraction.id).filter(PostInteraction.post_id == post.id, PostInteraction.action == "repost").count()
     owner = db.query(User).filter(User.id == post.user_id).first()
     return {
         "id": post.id,
@@ -60,6 +64,10 @@ def _serialize(post, db, viewer_id):
         "like_count": like_count,
         "comment_count": comment_count,
         "is_liked": liked,
+        "is_saved": saved,
+        "is_reposted": reposted,
+        "share_count": share_count,
+        "repost_count": repost_count,
         "created_at": post.created_at.isoformat() if post.created_at else None,
     }
 
