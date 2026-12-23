@@ -452,7 +452,7 @@ async def my_posts(
 ):
     viewer = _require_user(await get_current_user_from_request(request=request, db=db))
     rows = db.query(Post).filter(Post.user_id == viewer.id).order_by(Post.created_at.desc(), Post.id.desc()).all()
-    return {"success": True, "posts": [_serialize(p, db, viewer.id) for p in rows]}
+    return {"success": True, "posts": _serialize_many(rows, db, viewer.id)}
 
 
 @router.get("/user/{user_id}")
