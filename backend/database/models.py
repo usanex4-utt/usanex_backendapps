@@ -2508,3 +2508,22 @@ class PostComment(Base):
         Index("ix_post_comments_post_created", "post_id", "created_at"),
         Index("ix_post_comments_parent", "parent_id"),
     )
+
+# =========================================================
+# POST RECOMMENDATION INTERACTIONS
+# =========================================================
+
+class PostInteraction(Base):
+    __tablename__ = "post_interactions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    post_id = Column(Integer, index=True, nullable=False)
+    user_id = Column(Integer, index=True, nullable=False)
+    action = Column(String(20), index=True, nullable=False)
+    created_at = Column(DateTime, index=True, nullable=False, default=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("post_id", "user_id", "action", name="uq_post_interaction_user_action"),
+        Index("ix_post_interactions_user_action", "user_id", "action"),
+        Index("ix_post_interactions_post_action", "post_id", "action"),
+    )
