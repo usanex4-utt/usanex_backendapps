@@ -106,8 +106,8 @@ async def upload_post_media(
         with open(temp_path, "rb") as uploaded_file:
             signature = uploaded_file.read(12)
         valid_signature = (
-            (content_type == "image/jpeg" and signature.startswith(b"\\xff\\xd8\\xff"))
-            or (content_type == "image/png" and signature.startswith(b"\\x89PNG\\r\\n\\x1a\\n"))
+            (content_type == "image/jpeg" and signature.startswith(b"\xff\xd8\xff"))
+            or (content_type == "image/png" and signature.startswith(b"\x89PNG\r\n\x1a\n"))
             or (content_type == "image/webp" and signature.startswith(b"RIFF") and signature[8:12] == b"WEBP")
         )
         if not valid_signature:
@@ -488,6 +488,7 @@ async def track_post_interaction(
         PostInteraction.action == action,
     ).first()
 
+    created = False
     if action in {"save", "repost"} and existing:
         db.delete(existing)
         active = False
@@ -496,9 +497,10 @@ async def track_post_interaction(
     else:
         db.add(PostInteraction(post_id=post_id, user_id=user.id, action=action))
         active = True
+        created = True
 
     db.commit()
-    return {"success": True, "action": action, "active": active}
+    return {"success": True, "action": action, "active": active, "created": created}
 
 
 @router.post("/{post_id}/recommendation-feedback")
