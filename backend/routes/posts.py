@@ -143,8 +143,8 @@ def _serialize_many(posts, db, viewer_id):
         owner = owners.get(post.user_id)
         serialized.append({
             "id": post.id,
-            "user_id": owner.user_id if owner and owner.user_id else str(post.user_id),
-            "author_id": post.user_id,
+            "user_id": post.user_id,
+            "author_user_id": owner.user_id if owner and owner.user_id else str(post.user_id),
             "is_own_post": post.user_id == viewer_id,
             "username": owner.username if owner else "",
             "name": owner.name if owner else "",
@@ -702,6 +702,9 @@ async def delete_post(post_id: int, request: Request, db: Session = Depends(get_
     # Keep this explicit because the existing database has no ON DELETE cascades.
     db.query(PostRecommendationFeedback).filter(
         PostRecommendationFeedback.post_id == post_id
+    ).delete(synchronize_session=False)
+    db.query(PostReport).filter(
+        PostReport.post_id == post_id
     ).delete(synchronize_session=False)
     db.query(PostMedia).filter(PostMedia.post_id == post_id).delete(synchronize_session=False)
     db.query(PostLike).filter(PostLike.post_id == post_id).delete(synchronize_session=False)
