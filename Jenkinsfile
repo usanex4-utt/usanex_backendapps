@@ -3,17 +3,17 @@ pipeline {
     agent any
 
     environment {
-        // Replace this with your actual Python installation path.
-        // Example: C:\Python312\python.exe
+        // Python installation
         PYTHON_EXE = 'C:\\Users\\DELL\\AppData\\Local\\Programs\\Python\\Python312\\python.exe'
 
-        // Create this credential in Jenkins:
-        // ID: render-deploy-hook
-        RENDER_DEPLOY_HOOK = credentials('render-deploy-hook')
+        // Render Deploy Hooks (Jenkins Secret Text credentials)
+        RENDER_BACKEND_HOOK = credentials('render-deploy-hook')
+        RENDER_NODE_HOOK = credentials('render-node-hook')
+        RENDER_CPP_HOOK = credentials('render-cpp-hook')
     }
 
     options {
-        timeout(time: 15, unit: 'MINUTES')
+        timeout(time: 20, unit: 'MINUTES')
         buildDiscarder(logRotator(numToKeepStr: '5'))
         timestamps()
     }
@@ -21,12 +21,11 @@ pipeline {
     stages {
 
         // =====================================
-        // 1. CHECKOUT CODE
+        // 1. CHECKOUT BACKEND CODE
         // =====================================
-        stage('1. Checkout Code') {
+        stage('1. Checkout Backend Code') {
             steps {
-                echo 'Getting latest code from GitHub...'
-
+                echo 'Getting latest backend code from GitHub...'
                 checkout scm
             }
         }
@@ -36,45 +35,33 @@ pipeline {
         // =====================================
         stage('2. Setup Python Environment') {
             steps {
-                echo 'Checking Python installation...'
-
                 bat '''
                     @echo off
 
                     if not exist "%PYTHON_EXE%" (
                         echo ERROR: Python executable not found!
-                        echo Check PYTHON_EXE path in Jenkinsfile.
                         exit /b 1
                     )
 
                     "%PYTHON_EXE%" --version
-
                     if errorlevel 1 exit /b 1
-
-                    echo Creating virtual environment...
 
                     "%PYTHON_EXE%" -m venv .venv
-
                     if errorlevel 1 exit /b 1
-
-                    echo Virtual environment created successfully!
-
-                    .venv\\Scripts\\python.exe --version
 
                     .venv\\Scripts\\python.exe -m pip install --upgrade pip
-
                     if errorlevel 1 exit /b 1
+
+                    echo Python environment ready!
                 '''
             }
         }
 
         // =====================================
-        // 3. INSTALL DEPENDENCIES
+        // 3. INSTALL BACKEND DEPENDENCIES
         // =====================================
         stage('3. Install Dependencies') {
             steps {
-                echo 'Installing Python dependencies...'
-
                 bat '''
                     @echo off
 
@@ -84,10 +71,9 @@ pipeline {
                     )
 
                     .venv\\Scripts\\python.exe -m pip install -r requirements.txt
-
                     if errorlevel 1 exit /b 1
 
-                    echo All dependencies installed successfully!
+                    echo Dependencies installed!
                 '''
             }
         }
@@ -97,8 +83,6 @@ pipeline {
         // =====================================
         stage('4. Run Backend Tests') {
             steps {
-                echo 'Checking backend application...'
-
                 bat '''
                     @echo off
 
@@ -106,30 +90,76 @@ pipeline {
 
                     if errorlevel 1 exit /b 1
 
-                    echo Backend health check passed!
+                    echo Backend test passed!
                 '''
             }
         }
 
         // =====================================
-        // 5. DEPLOY TO RENDER
+        // 5. DEPLOY FASTAPI BACKEND
         // =====================================
-        stage('5. Deploy to Render') {
+        stage('5. Deploy Backend to Render') {
             steps {
-                echo 'Triggering Render deployment...'
+                echo 'Triggering FastAPI Backend deployment...'
 
                 bat '''
                     @echo off
 
                     curl.exe --fail --silent --show-error ^
-                    --request POST "%RENDER_DEPLOY_HOOK%"
+                    --request POST "%RENDER_BACKEND_HOOK%"
 
                     if errorlevel 1 (
-                        echo ERROR: Render deployment request failed!
+                        echo ERROR: Backend deployment trigger failed!
                         exit /b 1
                     )
 
-                    echo Render deployment triggered successfully!
+                    echo Backend deployment triggered!
+                '''
+            }
+        }
+
+        // =====================================
+        // 6. DEPLOY NODE CHAT SERVICE
+        // =====================================
+        stage('6. Deploy Node Chat to Render') {
+            steps {
+                echo 'Triggering Node Chat deployment...'
+
+                bat '''
+                    @echo off
+
+                    curl.exe --fail --silent --show-error ^
+                    --request POST "%RENDER_NODE_HOOK%"
+
+                    if errorlevel 1 (
+                        echo ERROR: Node deployment trigger failed!
+                        exit /b 1
+                    )
+
+                    echo Node Chat deployment triggered!
+                '''
+            }
+        }
+
+        // =====================================
+        // 7. DEPLOY C++ MEDIA WORKER
+        // =====================================
+        stage('7. Deploy C++ Worker to Render') {
+            steps {
+                echo 'Triggering C++ Media Worker deployment...'
+
+                bat '''
+                    @echo off
+
+                    curl.exe --fail --silent --show-error ^
+                    --request POST "%RENDER_CPP_HOOK%"
+
+                    if errorlevel 1 (
+                        echo ERROR: C++ deployment trigger failed!
+                        exit /b 1
+                    )
+
+                    echo C++ Media Worker deployment triggered!
                 '''
             }
         }
@@ -143,11 +173,14 @@ pipeline {
         success {
             echo '''
             =====================================
-            SUCCESS!
-            Python environment configured.
-            Dependencies installed.
-            Backend test passed.
-            Render deployment triggered.
+            ALL DEPLOYMENT REQUESTS TRIGGERED!
+
+            1. FastAPI Backend
+            2. Node Chat Service
+            3. C++ Media Worker
+
+            Backend tests passed.
+            Render deployment requests accepted.
             =====================================
             '''
         }
@@ -156,7 +189,10 @@ pipeline {
             echo '''
             =====================================
             PIPELINE FAILED!
+
             Check Jenkins Console Output.
+            Check Render Deploy Events.
+
             =====================================
             '''
         }
