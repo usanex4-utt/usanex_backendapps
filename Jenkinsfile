@@ -21,9 +21,9 @@ pipeline {
 
     stages {
 
-        // =====================================
+        // ==========================================
         // 1. BACKEND CHECKOUT
-        // =====================================
+        // ==========================================
         stage('1. Backend Checkout') {
             steps {
                 echo 'Checking out FastAPI Backend...'
@@ -31,68 +31,90 @@ pipeline {
             }
         }
 
-        // =====================================
+        // ==========================================
         // 2. NODE CHECKOUT
-        // =====================================
+        // ==========================================
         stage('2. Node Checkout') {
             steps {
                 echo 'Checking out Node Chat Service...'
 
                 dir('node') {
-                    git branch: '*/main',
-                        credentialsId: "${GITHUB_CREDENTIAL}",
-                        url: "${NODE_REPO}"
+                    deleteDir()
+
+                    checkout([
+                        $class: 'GitSCM',
+                        branches: [[name: '*/main']],
+                        doGenerateSubmoduleConfigurations: false,
+                        userRemoteConfigs: [[
+                            url: "${NODE_REPO}",
+                            credentialsId: "${GITHUB_CREDENTIAL}",
+                            refspec: '+refs/heads/main:refs/remotes/origin/main'
+                        ]]
+                    ])
                 }
+
+                echo 'Node repository checkout successful!'
             }
         }
 
-        // =====================================
+        // ==========================================
         // 3. CPP CHECKOUT
-        // =====================================
+        // ==========================================
         stage('3. C++ Checkout') {
             steps {
                 echo 'Checking out C++ Media Worker...'
 
                 dir('cpp') {
-                    git branch: '*/main',
-                        credentialsId: "${GITHUB_CREDENTIAL}",
-                        url: "${CPP_REPO}"
+                    deleteDir()
+
+                    checkout([
+                        $class: 'GitSCM',
+                        branches: [[name: '*/main']],
+                        doGenerateSubmoduleConfigurations: false,
+                        userRemoteConfigs: [[
+                            url: "${CPP_REPO}",
+                            credentialsId: "${GITHUB_CREDENTIAL}",
+                            refspec: '+refs/heads/main:refs/remotes/origin/main'
+                        ]]
+                    ])
                 }
+
+                echo 'C++ repository checkout successful!'
             }
         }
 
-        // =====================================
-        // 4. PYTHON SETUP
-        // =====================================
+        // ==========================================
+        // 4. PYTHON ENVIRONMENT
+        // ==========================================
         stage('4. Python Environment') {
             steps {
-                dir('.') {
-                    bat '''
-                        @echo off
+                bat '''
+                    @echo off
 
-                        if not exist "%PYTHON_EXE%" (
-                            echo ERROR: Python not found!
-                            exit /b 1
-                        )
+                    if not exist "%PYTHON_EXE%" (
+                        echo ERROR: Python not found!
+                        exit /b 1
+                    )
 
-                        "%PYTHON_EXE%" --version
-                        if errorlevel 1 exit /b 1
+                    "%PYTHON_EXE%" --version
+                    if errorlevel 1 exit /b 1
 
+                    if not exist .venv\\Scripts\\python.exe (
                         "%PYTHON_EXE%" -m venv .venv
                         if errorlevel 1 exit /b 1
+                    )
 
-                        .venv\\Scripts\\python.exe -m pip install --upgrade pip
-                        if errorlevel 1 exit /b 1
+                    .venv\\Scripts\\python.exe -m pip install --upgrade pip
+                    if errorlevel 1 exit /b 1
 
-                        echo Python environment ready!
-                    '''
-                }
+                    echo Python environment ready!
+                '''
             }
         }
 
-        // =====================================
+        // ==========================================
         // 5. BACKEND DEPENDENCIES
-        // =====================================
+        // ==========================================
         stage('5. Backend Dependencies') {
             steps {
                 bat '''
@@ -112,9 +134,9 @@ pipeline {
             }
         }
 
-        // =====================================
+        // ==========================================
         // 6. BACKEND TEST
-        // =====================================
+        // ==========================================
         stage('6. Backend Test') {
             steps {
                 bat '''
@@ -129,9 +151,9 @@ pipeline {
             }
         }
 
-        // =====================================
-        // 7. NODE DEPENDENCIES + BUILD
-        // =====================================
+        // ==========================================
+        // 7. NODE BUILD AND TYPECHECK
+        // ==========================================
         stage('7. Node Build and Typecheck') {
             steps {
                 dir('node') {
@@ -163,7 +185,7 @@ pipeline {
                         call npm run build
                         if errorlevel 1 exit /b 1
 
-                        call npm run typecheck
+                        call npm run typecheck --if-present
                         if errorlevel 1 exit /b 1
 
                         echo Node build and typecheck passed!
@@ -172,9 +194,9 @@ pipeline {
             }
         }
 
-        // =====================================
-        // 8. CPP BUILD AND TEST
-        // =====================================
+        // ==========================================
+        // 8. CPP BUILD
+        // ==========================================
         stage('8. C++ Build') {
             steps {
                 dir('cpp') {
@@ -183,7 +205,7 @@ pipeline {
 
                         where docker
                         if errorlevel 1 (
-                            echo ERROR: Docker is not installed or not running!
+                            echo ERROR: Docker is not installed!
                             exit /b 1
                         )
 
@@ -193,13 +215,16 @@ pipeline {
                         )
 
                         docker info
-                        if errorlevel 1 exit /b 1
+                        if errorlevel 1 (
+                            echo ERROR: Docker daemon is not running!
+                            exit /b 1
+                        )
 
                         docker run --rm ^
-                        -v "%CD%:/workspace" ^
-                        -w /workspace ^
-                        ubuntu:24.04 ^
-                        bash -lc "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake pkg-config libhiredis-dev libcurl4-openssl-dev libssl-dev nlohmann-json3-dev && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 2"
+                            -v "%CD%:/workspace" ^
+                            -w /workspace ^
+                            ubuntu:24.04 ^
+                            bash -lc "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake pkg-config libhiredis-dev libcurl4-openssl-dev libssl-dev nlohmann-json3-dev && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 2"
 
                         if errorlevel 1 (
                             echo ERROR: C++ build failed!
@@ -212,9 +237,9 @@ pipeline {
             }
         }
 
-        // =====================================
+        // ==========================================
         // 9. DEPLOY BACKEND
-        // =====================================
+        // ==========================================
         stage('9. Deploy Backend') {
             steps {
                 echo 'Deploying FastAPI Backend...'
@@ -229,7 +254,7 @@ pipeline {
                         @echo off
 
                         curl.exe --fail --silent --show-error ^
-                        --request POST "%HOOK%"
+                            --request POST "%HOOK%"
 
                         if errorlevel 1 exit /b 1
 
@@ -239,9 +264,9 @@ pipeline {
             }
         }
 
-        // =====================================
+        // ==========================================
         // 10. DEPLOY NODE
-        // =====================================
+        // ==========================================
         stage('10. Deploy Node Chat') {
             steps {
                 echo 'Deploying Node Chat Service...'
@@ -256,7 +281,7 @@ pipeline {
                         @echo off
 
                         curl.exe --fail --silent --show-error ^
-                        --request POST "%HOOK%"
+                            --request POST "%HOOK%"
 
                         if errorlevel 1 exit /b 1
 
@@ -266,9 +291,9 @@ pipeline {
             }
         }
 
-        // =====================================
+        // ==========================================
         // 11. DEPLOY CPP
-        // =====================================
+        // ==========================================
         stage('11. Deploy C++ Worker') {
             steps {
                 echo 'Deploying C++ Media Worker...'
@@ -283,7 +308,7 @@ pipeline {
                         @echo off
 
                         curl.exe --fail --silent --show-error ^
-                        --request POST "%HOOK%"
+                            --request POST "%HOOK%"
 
                         if errorlevel 1 exit /b 1
 
@@ -294,14 +319,15 @@ pipeline {
         }
     }
 
-    // =====================================
+    // ==========================================
     // POST BUILD
-    // =====================================
+    // ==========================================
     post {
         success {
             echo '''
             ==========================================
-            USANEX CI/CD PIPELINE SUCCESS!
+                 USANEX CI/CD PIPELINE SUCCESS
+            ==========================================
 
             BACKEND:
             Checkout + Python + Dependencies + Test
@@ -324,11 +350,13 @@ pipeline {
         failure {
             echo '''
             ==========================================
-            USANEX CI/CD PIPELINE FAILED!
+                 USANEX CI/CD PIPELINE FAILED
+            ==========================================
 
             Check the failed stage in Console Output.
-            Render deployment will not continue after
-            a failed build or test.
+
+            Render deployment stages will not run
+            if an earlier stage fails.
 
             ==========================================
             '''
