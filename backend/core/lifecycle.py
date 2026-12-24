@@ -30,7 +30,7 @@ from backend.websocket.redis_manager import redis_ws_manager
 
 logger = logging.getLogger(__name__)
 
-SELF_PING_URL = "https://usanex-backendapps.onrender.com/health"
+SELF_PING_URL = "https://usanex-backendapps-vlty.onrender.com/health"
 SELF_PING_INTERVAL = 600.0
 SELF_PING_TIMEOUT = 20.0
 
