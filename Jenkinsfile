@@ -3,90 +3,124 @@ pipeline {
     agent any
 
     environment {
-        // Python installation
         PYTHON_EXE = 'C:\\Users\\DELL\\AppData\\Local\\Programs\\Python\\Python312\\python.exe'
 
-        // Render Deploy Hooks (Jenkins Secret Text credentials)
-        RENDER_BACKEND_HOOK = credentials('render-deploy-hook')
-        RENDER_NODE_HOOK = credentials('render-node-hook')
-        RENDER_CPP_HOOK = credentials('render-cpp-hook')
+        BACKEND_REPO = 'https://github.com/usanex4-utt/usanex_backendapps.git'
+        NODE_REPO = 'https://github.com/usanex4-utt/node-chat-service.git'
+        CPP_REPO = 'https://github.com/usanex4-utt/Cpp_media_worker.git'
+
+        GITHUB_CREDENTIAL = 'github-token'
     }
 
     options {
-        timeout(time: 20, unit: 'MINUTES')
+        timeout(time: 45, unit: 'MINUTES')
         buildDiscarder(logRotator(numToKeepStr: '5'))
         timestamps()
+        disableConcurrentBuilds()
     }
 
     stages {
 
         // =====================================
-        // 1. CHECKOUT BACKEND CODE
+        // 1. BACKEND CHECKOUT
         // =====================================
-        stage('1. Checkout Backend Code') {
+        stage('1. Backend Checkout') {
             steps {
-                echo 'Getting latest backend code from GitHub...'
+                echo 'Checking out FastAPI Backend...'
                 checkout scm
             }
         }
 
         // =====================================
-        // 2. CHECK PYTHON & SETUP VENV
+        // 2. NODE CHECKOUT
         // =====================================
-        stage('2. Setup Python Environment') {
+        stage('2. Node Checkout') {
             steps {
-                bat '''
-                    @echo off
+                echo 'Checking out Node Chat Service...'
 
-                    if not exist "%PYTHON_EXE%" (
-                        echo ERROR: Python executable not found!
-                        exit /b 1
-                    )
-
-                    "%PYTHON_EXE%" --version
-                    if errorlevel 1 exit /b 1
-
-                    "%PYTHON_EXE%" -m venv .venv
-                    if errorlevel 1 exit /b 1
-
-                    .venv\\Scripts\\python.exe -m pip install --upgrade pip
-                    if errorlevel 1 exit /b 1
-
-                    echo Python environment ready!
-                '''
+                dir('node') {
+                    git branch: '*/main',
+                        credentialsId: "${GITHUB_CREDENTIAL}",
+                        url: "${NODE_REPO}"
+                }
             }
         }
 
         // =====================================
-        // 3. INSTALL BACKEND DEPENDENCIES
+        // 3. CPP CHECKOUT
         // =====================================
-        stage('3. Install Dependencies') {
+        stage('3. C++ Checkout') {
+            steps {
+                echo 'Checking out C++ Media Worker...'
+
+                dir('cpp') {
+                    git branch: '*/main',
+                        credentialsId: "${GITHUB_CREDENTIAL}",
+                        url: "${CPP_REPO}"
+                }
+            }
+        }
+
+        // =====================================
+        // 4. PYTHON SETUP
+        // =====================================
+        stage('4. Python Environment') {
+            steps {
+                dir('.') {
+                    bat '''
+                        @echo off
+
+                        if not exist "%PYTHON_EXE%" (
+                            echo ERROR: Python not found!
+                            exit /b 1
+                        )
+
+                        "%PYTHON_EXE%" --version
+                        if errorlevel 1 exit /b 1
+
+                        "%PYTHON_EXE%" -m venv .venv
+                        if errorlevel 1 exit /b 1
+
+                        .venv\\Scripts\\python.exe -m pip install --upgrade pip
+                        if errorlevel 1 exit /b 1
+
+                        echo Python environment ready!
+                    '''
+                }
+            }
+        }
+
+        // =====================================
+        // 5. BACKEND DEPENDENCIES
+        // =====================================
+        stage('5. Backend Dependencies') {
             steps {
                 bat '''
                     @echo off
 
                     if not exist requirements.txt (
-                        echo ERROR: requirements.txt not found!
+                        echo ERROR: requirements.txt missing!
                         exit /b 1
                     )
 
                     .venv\\Scripts\\python.exe -m pip install -r requirements.txt
+
                     if errorlevel 1 exit /b 1
 
-                    echo Dependencies installed!
+                    echo Backend dependencies installed!
                 '''
             }
         }
 
         // =====================================
-        // 4. BACKEND TEST
+        // 6. BACKEND TEST
         // =====================================
-        stage('4. Run Backend Tests') {
+        stage('6. Backend Test') {
             steps {
                 bat '''
                     @echo off
 
-                    .venv\\Scripts\\python.exe -c "import backend.main; print('App imports successfully!')"
+                    .venv\\Scripts\\python.exe -c "import backend.main; print('Backend import successful!')"
 
                     if errorlevel 1 exit /b 1
 
@@ -96,71 +130,166 @@ pipeline {
         }
 
         // =====================================
-        // 5. DEPLOY FASTAPI BACKEND
+        // 7. NODE DEPENDENCIES + BUILD
         // =====================================
-        stage('5. Deploy Backend to Render') {
+        stage('7. Node Build and Typecheck') {
             steps {
-                echo 'Triggering FastAPI Backend deployment...'
+                dir('node') {
+                    bat '''
+                        @echo off
 
-                bat '''
-                    @echo off
+                        where node
+                        if errorlevel 1 exit /b 1
 
-                    curl.exe --fail --silent --show-error ^
-                    --request POST "%RENDER_BACKEND_HOOK%"
+                        where npm
+                        if errorlevel 1 exit /b 1
 
-                    if errorlevel 1 (
-                        echo ERROR: Backend deployment trigger failed!
-                        exit /b 1
-                    )
+                        node --version
+                        npm --version
 
-                    echo Backend deployment triggered!
-                '''
+                        if not exist package.json (
+                            echo ERROR: package.json missing!
+                            exit /b 1
+                        )
+
+                        if not exist package-lock.json (
+                            echo ERROR: package-lock.json missing!
+                            exit /b 1
+                        )
+
+                        call npm ci
+                        if errorlevel 1 exit /b 1
+
+                        call npm run build
+                        if errorlevel 1 exit /b 1
+
+                        call npm run typecheck
+                        if errorlevel 1 exit /b 1
+
+                        echo Node build and typecheck passed!
+                    '''
+                }
             }
         }
 
         // =====================================
-        // 6. DEPLOY NODE CHAT SERVICE
+        // 8. CPP BUILD AND TEST
         // =====================================
-        stage('6. Deploy Node Chat to Render') {
+        stage('8. C++ Build') {
             steps {
-                echo 'Triggering Node Chat deployment...'
+                dir('cpp') {
+                    bat '''
+                        @echo off
 
-                bat '''
-                    @echo off
+                        where docker
+                        if errorlevel 1 (
+                            echo ERROR: Docker is not installed or not running!
+                            exit /b 1
+                        )
 
-                    curl.exe --fail --silent --show-error ^
-                    --request POST "%RENDER_NODE_HOOK%"
+                        if not exist CMakeLists.txt (
+                            echo ERROR: CMakeLists.txt missing!
+                            exit /b 1
+                        )
 
-                    if errorlevel 1 (
-                        echo ERROR: Node deployment trigger failed!
-                        exit /b 1
-                    )
+                        docker info
+                        if errorlevel 1 exit /b 1
 
-                    echo Node Chat deployment triggered!
-                '''
+                        docker run --rm ^
+                        -v "%CD%:/workspace" ^
+                        -w /workspace ^
+                        ubuntu:24.04 ^
+                        bash -lc "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake pkg-config libhiredis-dev libcurl4-openssl-dev libssl-dev nlohmann-json3-dev && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 2"
+
+                        if errorlevel 1 (
+                            echo ERROR: C++ build failed!
+                            exit /b 1
+                        )
+
+                        echo C++ build passed!
+                    '''
+                }
             }
         }
 
         // =====================================
-        // 7. DEPLOY C++ MEDIA WORKER
+        // 9. DEPLOY BACKEND
         // =====================================
-        stage('7. Deploy C++ Worker to Render') {
+        stage('9. Deploy Backend') {
             steps {
-                echo 'Triggering C++ Media Worker deployment...'
+                echo 'Deploying FastAPI Backend...'
 
-                bat '''
-                    @echo off
-
-                    curl.exe --fail --silent --show-error ^
-                    --request POST "%RENDER_CPP_HOOK%"
-
-                    if errorlevel 1 (
-                        echo ERROR: C++ deployment trigger failed!
-                        exit /b 1
+                withCredentials([
+                    string(
+                        credentialsId: 'render-deploy-hook',
+                        variable: 'HOOK'
                     )
+                ]) {
+                    bat '''
+                        @echo off
 
-                    echo C++ Media Worker deployment triggered!
-                '''
+                        curl.exe --fail --silent --show-error ^
+                        --request POST "%HOOK%"
+
+                        if errorlevel 1 exit /b 1
+
+                        echo Backend deployment triggered!
+                    '''
+                }
+            }
+        }
+
+        // =====================================
+        // 10. DEPLOY NODE
+        // =====================================
+        stage('10. Deploy Node Chat') {
+            steps {
+                echo 'Deploying Node Chat Service...'
+
+                withCredentials([
+                    string(
+                        credentialsId: 'render-node-hook',
+                        variable: 'HOOK'
+                    )
+                ]) {
+                    bat '''
+                        @echo off
+
+                        curl.exe --fail --silent --show-error ^
+                        --request POST "%HOOK%"
+
+                        if errorlevel 1 exit /b 1
+
+                        echo Node deployment triggered!
+                    '''
+                }
+            }
+        }
+
+        // =====================================
+        // 11. DEPLOY CPP
+        // =====================================
+        stage('11. Deploy C++ Worker') {
+            steps {
+                echo 'Deploying C++ Media Worker...'
+
+                withCredentials([
+                    string(
+                        credentialsId: 'render-cpp-hook',
+                        variable: 'HOOK'
+                    )
+                ]) {
+                    bat '''
+                        @echo off
+
+                        curl.exe --fail --silent --show-error ^
+                        --request POST "%HOOK%"
+
+                        if errorlevel 1 exit /b 1
+
+                        echo C++ deployment triggered!
+                    '''
+                }
             }
         }
     }
@@ -169,36 +298,44 @@ pipeline {
     // POST BUILD
     // =====================================
     post {
-
         success {
             echo '''
-            =====================================
-            ALL DEPLOYMENT REQUESTS TRIGGERED!
+            ==========================================
+            USANEX CI/CD PIPELINE SUCCESS!
 
-            1. FastAPI Backend
-            2. Node Chat Service
-            3. C++ Media Worker
+            BACKEND:
+            Checkout + Python + Dependencies + Test
 
-            Backend tests passed.
-            Render deployment requests accepted.
-            =====================================
+            NODE:
+            Checkout + npm ci + Build + Typecheck
+
+            C++:
+            Checkout + CMake + Build
+
+            RENDER:
+            Backend deployment triggered
+            Node deployment triggered
+            C++ deployment triggered
+
+            ==========================================
             '''
         }
 
         failure {
             echo '''
-            =====================================
-            PIPELINE FAILED!
+            ==========================================
+            USANEX CI/CD PIPELINE FAILED!
 
-            Check Jenkins Console Output.
-            Check Render Deploy Events.
+            Check the failed stage in Console Output.
+            Render deployment will not continue after
+            a failed build or test.
 
-            =====================================
+            ==========================================
             '''
         }
 
         always {
-            echo 'Jenkins pipeline execution completed.'
+            echo 'UtaNexa CI/CD execution completed.'
         }
     }
 }
