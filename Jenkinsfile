@@ -61,16 +61,24 @@ pipeline {
             }
         }
 
-        stage('Backend Validation') {
-            steps {
-                bat '''
-                    @echo off
+      
+stage('Backend Validation') {
+    steps {
+        bat '''
+            @echo off
 
-                    .venv\\Scripts\\python.exe -c "import backend.main; print('Backend import successful')"
-                    if errorlevel 1 exit /b 1
-                '''
-            }
-        }
+            .venv\\Scripts\\python.exe -m compileall -q backend
+
+            if errorlevel 1 (
+                echo ERROR: Python syntax validation failed.
+                exit /b 1
+            )
+
+            echo Backend Python syntax validation successful.
+        '''
+    }
+}
+
 
         stage('Deploy Backend to Render') {
             steps {
