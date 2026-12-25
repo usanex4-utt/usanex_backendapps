@@ -112,3 +112,5 @@ web-build/
 *.tmp
 *.temp
 *.bak
+
+backend/firebase-service-account.json

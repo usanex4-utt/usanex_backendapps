@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
 import firebase_admin
@@ -111,6 +112,11 @@ async def send_push_to_user(
                 if row[0]
             )
         )
+        # "Stop ringing" is a silent Android-only control message; other
+        # platforms would show it as an empty notification.
+        if (data or {}).get("type") == "call_cancelled":
+            token_devices = [d for d in token_devices if d[1] == "android"]
+
         token_list = [token for token, _ in token_devices]
 
         if not token_list:
@@ -208,10 +214,15 @@ def _build_message(
     presentation. iOS and Web keep a full notification block.
     """
     if device_type == "android":
+        # A call push that arrives after the ring window is worse than none.
+        is_call = safe_data.get("type") in ("incoming_call", "call_cancelled")
         return messaging.Message(
             data=safe_data,
             token=token,
-            android=messaging.AndroidConfig(priority="high"),
+            android=messaging.AndroidConfig(
+                priority="high",
+                ttl=timedelta(seconds=45) if is_call else None,
+            ),
         )
 
     web_notification_args: Dict[str, Any] = {"title": title, "body": body}
