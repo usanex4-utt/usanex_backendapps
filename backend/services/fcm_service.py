@@ -114,7 +114,8 @@ async def send_push_to_user(
         )
         # "Stop ringing" is a silent Android-only control message; other
         # platforms would show it as an empty notification.
-        if (data or {}).get("type") == "call_cancelled":
+        # `android_only` is set when the user is also connected elsewhere.
+        if (data or {}).get("type") == "call_cancelled" or (data or {}).get("android_only"):
             token_devices = [d for d in token_devices if d[1] == "android"]
 
         token_list = [token for token, _ in token_devices]
