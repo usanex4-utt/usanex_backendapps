@@ -93,7 +93,7 @@ def _serialize_many(posts, db, viewer_id):
         )
         .filter(
             PostInteraction.post_id.in_(post_ids),
-            PostInteraction.action.in_(["share", "repost"]),
+            PostInteraction.action.in_(["share", "repost", "save"]),
         )
         .group_by(PostInteraction.post_id, PostInteraction.action)
         .all()
@@ -174,6 +174,7 @@ def _serialize_many(posts, db, viewer_id):
             "is_reposted": (post.id, "repost") in viewer_actions,
             "share_count": interaction_counts.get((post.id, "share"), 0),
             "repost_count": interaction_counts.get((post.id, "repost"), 0),
+            "save_count": interaction_counts.get((post.id, "save"), 0),
             "recommendation_feedback": feedback_by_post.get(post.id),
             "created_at": post.created_at.isoformat() if post.created_at else None,
         })
