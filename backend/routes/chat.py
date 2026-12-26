@@ -58,7 +58,9 @@ from ..services.redis import (
 )
 from ..services.supabase_storage import (
     delete_chat_media,
+    chat_storage_path,
     get_chat_media_signed_url,
+    presign_chat_media,
     upload_chat_media,
 )
 from ..websocket.chat_manager import chat_manager
@@ -312,20 +314,37 @@ def serialize_user(user) -> dict:
 # MESSAGE SERIALIZATION
 # ========================================================
 
-def safe_chat_media_url(media_path):
+def safe_chat_media_url(media_path, sender_id=None):
     """Return existing signed URLs or sign a stored Supabase path."""
     if not media_path:
         return None
 
     # Node chat history may already contain a signed Supabase URL.
     if isinstance(media_path, str) and media_path.startswith(("https://", "http://")):
-        return media_path
+        # Re-sign our own chat links, which expire one hour after upload.
+        storage_path = chat_storage_path(media_path, sender_id)
+        if not storage_path:
+            return media_path
+        media_path = storage_path
 
     try:
         return get_chat_media_signed_url(media_path)
     except Exception:
         logger.exception("Chat media URL unavailable: %s", media_path)
         return None
+
+
+def presign_message_media(items) -> None:
+    """Sign all media of a history page together; `items` = (media_url, sender_id)."""
+    paths = []
+    for media_url, sender_id in items:
+        if not media_url:
+            continue
+        if media_url.startswith(("https://", "http://")):
+            media_url = chat_storage_path(media_url, sender_id)
+        if media_url:
+            paths.append(media_url)
+    presign_chat_media(paths)
 
 
 def serialize_message(msg: ChatMessage) -> dict:
@@ -337,7 +356,7 @@ def serialize_message(msg: ChatMessage) -> dict:
         # Both keys are returned — clients use one or the other.
         "content": msg.content,
         "message": msg.content,
-        "media_url": safe_chat_media_url(msg.media_url),
+        "media_url": safe_chat_media_url(msg.media_url, msg.sender_id),
         "media_type": msg.media_type,
         "reply_to_message_id": msg.reply_to_message_id,
         # Both read keys — same rationale as content/message.
@@ -689,10 +708,16 @@ async def get_chat(
                 message["is_pinned"] = int(str(message.get("id")) in {str(value) for value in pinned_ids})
 
             # Raw storage paths -> signed URLs.
+            presign_message_media(
+                (message.get("media_url"), message.get("sender_id"))
+                for message in cached_messages
+            )
             for message in cached_messages:
                 media_path = message.get("media_url")
                 if media_path:
-                    message["media_url"] = safe_chat_media_url(media_path)
+                    message["media_url"] = safe_chat_media_url(
+                        media_path, message.get("sender_id")
+                    )
 
             # Reflect the just-marked read state on incoming messages.
             for message in cached_messages:
@@ -758,6 +783,10 @@ async def get_chat(
         )
 
     await message_cache.clear_unread(current_user.id, chat_user.id)
+
+    presign_message_media(
+        (message.media_url, message.sender_id) for message in messages
+    )
 
     serialized_messages = []
     for message in messages:

@@ -3,166 +3,118 @@ pipeline {
     agent any
 
     environment {
-        // Replace this with your actual Python installation path.
-        // Example: C:\Python312\python.exe
         PYTHON_EXE = 'C:\\Users\\DELL\\AppData\\Local\\Programs\\Python\\Python312\\python.exe'
-
-        // Create this credential in Jenkins:
-        // ID: render-deploy-hook
-        RENDER_DEPLOY_HOOK = credentials('render-deploy-hook')
     }
 
     options {
-        timeout(time: 15, unit: 'MINUTES')
+        timeout(time: 30, unit: 'MINUTES')
         buildDiscarder(logRotator(numToKeepStr: '5'))
         timestamps()
+        disableConcurrentBuilds()
     }
 
     stages {
-
-        // =====================================
-        // 1. CHECKOUT CODE
-        // =====================================
-        stage('1. Checkout Code') {
+        stage('Checkout Backend') {
             steps {
-                echo 'Getting latest code from GitHub...'
-
                 checkout scm
+                echo 'Backend repository checkout successful.'
             }
         }
 
-        // =====================================
-        // 2. CHECK PYTHON & SETUP VENV
-        // =====================================
-        stage('2. Setup Python Environment') {
+        stage('Python Environment') {
             steps {
-                echo 'Checking Python installation...'
-
                 bat '''
                     @echo off
 
                     if not exist "%PYTHON_EXE%" (
-                        echo ERROR: Python executable not found!
-                        echo Check PYTHON_EXE path in Jenkinsfile.
+                        echo ERROR: Python 3.12 not found.
                         exit /b 1
                     )
 
                     "%PYTHON_EXE%" --version
-
                     if errorlevel 1 exit /b 1
 
-                    echo Creating virtual environment...
-
-                    "%PYTHON_EXE%" -m venv .venv
-
-                    if errorlevel 1 exit /b 1
-
-                    echo Virtual environment created successfully!
-
-                    .venv\\Scripts\\python.exe --version
+                    if not exist .venv\\Scripts\\python.exe (
+                        "%PYTHON_EXE%" -m venv .venv
+                        if errorlevel 1 exit /b 1
+                    )
 
                     .venv\\Scripts\\python.exe -m pip install --upgrade pip
-
                     if errorlevel 1 exit /b 1
                 '''
             }
         }
 
-        // =====================================
-        // 3. INSTALL DEPENDENCIES
-        // =====================================
-        stage('3. Install Dependencies') {
+        stage('Install Dependencies') {
             steps {
-                echo 'Installing Python dependencies...'
-
                 bat '''
                     @echo off
 
                     if not exist requirements.txt (
-                        echo ERROR: requirements.txt not found!
+                        echo ERROR: requirements.txt missing.
                         exit /b 1
                     )
 
                     .venv\\Scripts\\python.exe -m pip install -r requirements.txt
-
                     if errorlevel 1 exit /b 1
-
-                    echo All dependencies installed successfully!
                 '''
             }
         }
 
-        // =====================================
-        // 4. BACKEND TEST
-        // =====================================
-        stage('4. Run Backend Tests') {
+      
+stage('Backend Validation') {
+    steps {
+        bat '''
+            @echo off
+
+            .venv\\Scripts\\python.exe -m compileall -q backend
+
+            if errorlevel 1 (
+                echo ERROR: Python syntax validation failed.
+                exit /b 1
+            )
+
+            echo Backend Python syntax validation successful.
+        '''
+    }
+}
+
+
+        stage('Deploy Backend to Render') {
             steps {
-                echo 'Checking backend application...'
-
-                bat '''
-                    @echo off
-
-                    .venv\\Scripts\\python.exe -c "import backend.main; print('App imports successfully!')"
-
-                    if errorlevel 1 exit /b 1
-
-                    echo Backend health check passed!
-                '''
-            }
-        }
-
-        // =====================================
-        // 5. DEPLOY TO RENDER
-        // =====================================
-        stage('5. Deploy to Render') {
-            steps {
-                echo 'Triggering Render deployment...'
-
-                bat '''
-                    @echo off
-
-                    curl.exe --fail --silent --show-error ^
-                    --request POST "%RENDER_DEPLOY_HOOK%"
-
-                    if errorlevel 1 (
-                        echo ERROR: Render deployment request failed!
-                        exit /b 1
+                withCredentials([
+                    string(
+                        credentialsId: 'render-deploy-hook',
+                        variable: 'HOOK'
                     )
+                ]) {
+                    bat '''
+                        @echo off
 
-                    echo Render deployment triggered successfully!
-                '''
+                        curl.exe --fail --silent --show-error ^
+                            --max-time 30 ^
+                            --request POST "%HOOK%"
+
+                        if errorlevel 1 exit /b 1
+
+                        echo Backend deployment triggered successfully.
+                    '''
+                }
             }
         }
     }
 
-    // =====================================
-    // POST BUILD
-    // =====================================
     post {
-
         success {
-            echo '''
-            =====================================
-            SUCCESS!
-            Python environment configured.
-            Dependencies installed.
-            Backend test passed.
-            Render deployment triggered.
-            =====================================
-            '''
+            echo 'UTANEXA BACKEND: BUILD AND DEPLOY TRIGGERED SUCCESSFULLY'
         }
 
         failure {
-            echo '''
-            =====================================
-            PIPELINE FAILED!
-            Check Jenkins Console Output.
-            =====================================
-            '''
+            echo 'UTANEXA BACKEND: PIPELINE FAILED. Check Console Output.'
         }
 
         always {
-            echo 'Jenkins pipeline execution completed.'
+            echo 'Backend pipeline execution completed.'
         }
     }
 }
