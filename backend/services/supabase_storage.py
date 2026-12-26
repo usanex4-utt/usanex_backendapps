@@ -6,6 +6,8 @@ from backend.storage.supabase import (  # noqa: F401
     LOCAL_URL_PREFIX,
     SUPABASE_AVAILABLE,
     _supabase_configured,
+    chat_storage_path,
+    presign_chat_media,
     delete_chat_media,
     delete_moment_media,
     get_chat_media_signed_url,
