@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 try:
     from supabase import Client, create_client
@@ -178,6 +180,66 @@ def delete_chat_media(file_path: str) -> None:
         raise RuntimeError("Chat media delete failed.") from exc
 
 
+# Signed URLs are reused for half their lifetime: fewer Supabase calls, and a
+# client never receives one with less than 30 minutes left.
+_SIGNED_URL_REUSE_SECONDS = 1800
+_SIGNED_URL_CACHE_MAX = 5000
+_signed_url_cache: dict[str, tuple[float, str]] = {}
+
+
+def chat_storage_path(url: str, owner_id) -> str | None:
+    """
+    Recover the storage path from a (possibly expired) chat-media signed URL.
+
+    Clients send the upload's signed URL back as `media_url`, so that is what
+    ends up in the DB. Only files inside the sender's own folder are accepted,
+    so a crafted message cannot get someone else's file signed.
+    """
+    base = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    if not base or not url or owner_id is None:
+        return None
+
+    parsed, expected = urlsplit(url), urlsplit(base)
+    prefix = f"/storage/v1/object/sign/{CHAT_BUCKET}/"
+    if parsed.netloc != expected.netloc or not parsed.path.startswith(prefix):
+        return None
+
+    path = unquote(parsed.path[len(prefix):])
+    if not path.startswith(f"chats/{owner_id}/") or ".." in path:
+        return None
+    return path
+
+
+def presign_chat_media(paths: list[str], expires_in: int = 3600) -> None:
+    """
+    Sign many chat files with one Supabase request and fill the cache.
+
+    Best effort: anything not signed here is signed one by one on read.
+    """
+    now = time.monotonic()
+    missing = [
+        path
+        for path in dict.fromkeys(paths)
+        if _signed_url_cache.get(f"{expires_in}:{path}", (0, ""))[0] <= now
+    ]
+    if not missing or not _supabase_configured():
+        return
+
+    try:
+        results = get_supabase_client().storage.from_(CHAT_BUCKET).create_signed_urls(
+            missing, expires_in
+        )
+        if len(_signed_url_cache) + len(results) > _SIGNED_URL_CACHE_MAX:
+            _signed_url_cache.clear()
+        until = now + min(_SIGNED_URL_REUSE_SECONDS, expires_in // 2)
+        for path, item in zip(missing, results):
+            signed_url = item.get("signedURL") or item.get("signedUrl")
+            if signed_url and not item.get("error"):
+                _signed_url_cache[f"{expires_in}:{path}"] = (until, signed_url)
+    except Exception as exc:
+        logger.warning("Chat media batch signing failed: %s", exc)
+
+
 def get_chat_media_signed_url(
     file_path: str,
     expires_in: int = 3600,
@@ -194,6 +256,12 @@ def get_chat_media_signed_url(
     if not file_path:
         raise ValueError("Chat media path is required.")
 
+    now = time.monotonic()
+    cache_key = f"{expires_in}:{file_path}"
+    cached = _signed_url_cache.get(cache_key)
+    if cached and cached[0] > now:
+        return cached[1]
+
     try:
         result = get_supabase_client().storage.from_(CHAT_BUCKET).create_signed_url(
             path=file_path,
@@ -204,6 +272,10 @@ def get_chat_media_signed_url(
         if not signed_url:
             raise RuntimeError("Signed URL was not returned.")
 
+        if len(_signed_url_cache) >= _SIGNED_URL_CACHE_MAX:
+            _signed_url_cache.clear()
+        reuse = min(_SIGNED_URL_REUSE_SECONDS, expires_in // 2)
+        _signed_url_cache[cache_key] = (now + reuse, signed_url)
         return signed_url
 
     except Exception as exc:
