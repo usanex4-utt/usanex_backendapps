@@ -1,0 +1,120 @@
+
+# ==========================================
+# USANEX - PYTHON / FASTAPI BACKEND
+# ==========================================
+
+# Python virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Firebase service account credentials
+firebase-service-account.json
+*-firebase-adminsdk-*.json
+backend/firebase-service-account.json
+
+# Python cache files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+wheels/
+pip-wheel-metadata/
+
+# Testing and coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.hypothesis/
+
+# Type checking / linting
+.mypy_cache/
+.dmypy.json
+.pyre/
+.ruff_cache/
+
+# ==========================================
+# IDE / EDITORS
+# ==========================================
+
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ==========================================
+# OS FILES
+# ==========================================
+
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# ==========================================
+# UPLOADS / USER GENERATED FILES
+# ==========================================
+
+backend/static/uploads/
+uploads/
+
+# ==========================================
+# LOGS
+# ==========================================
+
+*.log
+logs/
+
+# ==========================================
+# DATABASE / LOCAL DATA
+# ==========================================
+
+*.sqlite
+*.sqlite3
+*.db
+
+# ==========================================
+# NODE / REACT NATIVE / EXPO
+# ==========================================
+
+node_modules/
+.expo/
+.expo-shared/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# ==========================================
+# FRONTEND BUILD OUTPUTS
+# ==========================================
+
+.next/
+out/
+web-build/
+
+# ==========================================
+# LOCAL ENVIRONMENT / TEMPORARY FILES
+# ==========================================
+
+*.tmp
+*.temp
+*.bak
+
+backend/firebase-service-account.json
+
+.env
+.env.*
+!.env.example

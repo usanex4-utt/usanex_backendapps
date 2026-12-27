@@ -1,0 +1,1 @@
+"""USANEX AI Spirit module."""
