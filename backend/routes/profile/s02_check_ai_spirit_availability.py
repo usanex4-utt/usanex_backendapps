@@ -152,6 +152,9 @@ def build_profile_response(
             "website": target_user.website,
             "instagram": target_user.instagram,
             "social_link": target_user.social_link,
+            "district": target_user.district,
+            "state": target_user.state,
+            "country": target_user.country,
             "is_private": bool(target_user.is_private),
         },
         "ai_spirit_available": ai_spirit_available,
@@ -243,6 +246,9 @@ async def update_my_profile(
     current_user.website = clean_optional_text(data.website)
     current_user.instagram = clean_optional_text(data.instagram)
     current_user.social_link = clean_optional_text(data.social_link)
+    current_user.district = clean_optional_text(data.district)
+    current_user.state = clean_optional_text(data.state)
+    current_user.country = clean_optional_text(data.country) or "India"
 
     try:
         db.add(current_user)
@@ -272,6 +278,9 @@ async def update_my_profile(
             "website": current_user.website,
             "instagram": current_user.instagram,
             "social_link": current_user.social_link,
+            "district": current_user.district,
+            "state": current_user.state,
+            "country": current_user.country,
             "is_private": bool(current_user.is_private),
         },
     }
