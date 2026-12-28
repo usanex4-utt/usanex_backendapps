@@ -53,6 +53,9 @@ class UpdateProfileRequest(BaseModel):
     website: str | None = Field(default=None, max_length=500)
     instagram: str | None = Field(default=None, max_length=500)
     social_link: str | None = Field(default=None, max_length=500)
+    district: str | None = Field(default=None, max_length=100)
+    state: str | None = Field(default=None, max_length=100)
+    country: str | None = Field(default=None, max_length=100)
 
 
 class PrivacyToggleBody(BaseModel):
