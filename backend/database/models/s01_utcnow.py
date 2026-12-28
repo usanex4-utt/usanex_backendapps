@@ -86,6 +86,10 @@ class User(Base):
         nullable=True,
     )
 
+    district = Column(String(100), nullable=True)
+    state = Column(String(100), nullable=True)
+    country = Column(String(100), nullable=True)
+
     created_at = Column(
         DateTime,
         index=True,
