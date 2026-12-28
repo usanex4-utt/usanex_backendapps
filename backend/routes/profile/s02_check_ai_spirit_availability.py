@@ -152,9 +152,15 @@ def build_profile_response(
             "website": target_user.website,
             "instagram": target_user.instagram,
             "social_link": target_user.social_link,
-            "district": target_user.district,
-            "state": target_user.state,
-            "country": target_user.country,
+            **(
+                {
+                    "district": target_user.district,
+                    "state": target_user.state,
+                    "country": target_user.country,
+                }
+                if is_self
+                else {}
+            ),
             "is_private": bool(target_user.is_private),
         },
         "ai_spirit_available": ai_spirit_available,
