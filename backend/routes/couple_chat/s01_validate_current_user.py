@@ -136,6 +136,7 @@ async def send_couple_message_notification(
             data={
                 "type": "couple_message",
                 "sender_id": str(sender.id),
+                "sender_photo": sender.profile_photo or "",
                 "receiver_id": str(receiver_id),
                 "room_id": str(room_id),
                 "message_id": str(message.id),

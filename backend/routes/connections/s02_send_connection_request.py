@@ -113,6 +113,7 @@ async def send_connection_request(
             data={
                 "type": "connection_request",
                 "sender_id": str(current_user.id),
+                "sender_photo": current_user.profile_photo or "",
                 "request_id": str(request_row.id),
             },
         )
@@ -235,6 +236,7 @@ async def accept_connection_request(
             data={
                 "type": "connection_accepted",
                 "sender_id": str(current_user.id),
+                "sender_photo": current_user.profile_photo or "",
             },
         )
     except ImportError:

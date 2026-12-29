@@ -193,6 +193,7 @@ async def send_follow_notification(
             data={
                 "type": "follow",
                 "sender_id": str(current_user.id),
+                "sender_photo": current_user.profile_photo or "",
                 "sender_user_id": str(current_user.user_id),
             },
         )
