@@ -29,6 +29,7 @@ from .s03_get_reel_preferences import (
     get_reel_preferences,
     update_reel_preferences,
     upload_profile_photo,
+    delete_profile_photo,
 )
 
 __all__ = [
@@ -58,4 +59,5 @@ __all__ = [
     "update_my_profile",
     "update_reel_preferences",
     "upload_profile_photo",
+    "delete_profile_photo",
 ]
