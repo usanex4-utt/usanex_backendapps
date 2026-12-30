@@ -90,6 +90,12 @@ class User(Base):
     state = Column(String(100), nullable=True)
     country = Column(String(100), nullable=True)
     gender = Column(String(30), nullable=True)
+    account_type = Column(
+        String(20),
+        nullable=False,
+        default="Personal",
+        server_default="Personal",
+    )
 
     created_at = Column(
         DateTime,
