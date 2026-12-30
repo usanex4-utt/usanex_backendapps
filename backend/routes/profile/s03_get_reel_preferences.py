@@ -1,5 +1,6 @@
 import os
 import tempfile
+from urllib.parse import urlparse
 from uuid import uuid4
 from fastapi import (
     Depends,
@@ -260,6 +261,75 @@ async def upload_profile_photo(
                 logger.warning("Unable to remove temporary profile photo")
 
         await photo.close()
+
+
+# =========================================================
+# DELETE MY PROFILE PHOTO
+# =========================================================
+
+
+@router.delete("/me/photo")
+async def delete_profile_photo(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    current_user = await get_current_user_from_request(
+        request=request,
+        db=db,
+    )
+
+    if current_user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required",
+        )
+
+    old_photo_url = current_user.profile_photo
+    if not old_photo_url:
+        return {
+            "success": True,
+            "profile_photo": None,
+            "message": "Profile picture is already empty.",
+        }
+
+    # Clear the user's profile first. Legacy Cloudinary URLs are not deleted
+    # here; only files hosted by this app's UploadThing endpoint are eligible.
+    try:
+        current_user.profile_photo = None
+        db.add(current_user)
+        db.commit()
+        db.refresh(current_user)
+    except Exception:
+        db.rollback()
+        logger.exception("Profile photo database removal failed")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to remove profile picture.",
+        )
+
+    parsed = urlparse(str(old_photo_url))
+    host = (parsed.hostname or "").lower()
+    parts = [part for part in parsed.path.split("/") if part]
+    if host.endswith(".ufs.sh") and len(parts) >= 2 and parts[-2] == "f":
+        file_key = parts[-1]
+        try:
+            deleted = await delete_media(file_key)
+            if not deleted:
+                logger.warning("Profile photo cleared but UploadThing file deletion failed")
+        except Exception:
+            logger.exception("Profile photo cleared but UploadThing cleanup failed")
+
+    return {
+        "success": True,
+        "profile_photo": None,
+        "message": "Profile picture removed successfully.",
+        "user": {
+            "id": current_user.id,
+            "user_id": current_user.user_id,
+            "username": current_user.username,
+            "profile_photo": None,
+        },
+    }
 
 
 # =========================================================
