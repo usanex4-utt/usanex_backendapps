@@ -158,6 +158,8 @@ def build_profile_response(
                     "state": target_user.state,
                     "country": target_user.country,
                     "gender": target_user.gender,
+            "created_at": target_user.created_at.isoformat() if target_user.created_at else None,
+            "account_type": target_user.account_type or "Personal",
                 }
                 if is_self
                 else {}
@@ -266,6 +268,13 @@ async def update_my_profile(
         )
     current_user.gender = gender
 
+    account_type = clean_optional_text(data.account_type)
+    if account_type is not None:
+        normalized_account_type = account_type.strip().lower()
+        if normalized_account_type not in {"personal", "business"}:
+            raise HTTPException(status_code=400, detail="Invalid account type.")
+        current_user.account_type = normalized_account_type.capitalize()
+
     try:
         db.add(current_user)
         db.commit()
@@ -298,6 +307,8 @@ async def update_my_profile(
             "state": current_user.state,
             "country": current_user.country,
             "gender": current_user.gender,
+            "created_at": current_user.created_at.isoformat() if current_user.created_at else None,
+            "account_type": current_user.account_type or "Personal",
             "is_private": bool(current_user.is_private),
         },
     }
