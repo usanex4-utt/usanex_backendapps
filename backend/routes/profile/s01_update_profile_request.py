@@ -56,6 +56,7 @@ class UpdateProfileRequest(BaseModel):
     district: str | None = Field(default=None, max_length=100)
     state: str | None = Field(default=None, max_length=100)
     country: str | None = Field(default=None, max_length=100)
+    gender: str | None = Field(default=None, max_length=30)
 
 
 class PrivacyToggleBody(BaseModel):
