@@ -157,6 +157,7 @@ def build_profile_response(
                     "district": target_user.district,
                     "state": target_user.state,
                     "country": target_user.country,
+                    "gender": target_user.gender,
                 }
                 if is_self
                 else {}
@@ -256,6 +257,15 @@ async def update_my_profile(
     current_user.state = clean_optional_text(data.state)
     current_user.country = clean_optional_text(data.country) or "India"
 
+    gender = clean_optional_text(data.gender)
+    allowed_genders = {"Male", "Female", "Other", "Prefer not to say"}
+    if gender is not None and gender not in allowed_genders:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid gender value.",
+        )
+    current_user.gender = gender
+
     try:
         db.add(current_user)
         db.commit()
@@ -287,6 +297,7 @@ async def update_my_profile(
             "district": current_user.district,
             "state": current_user.state,
             "country": current_user.country,
+            "gender": current_user.gender,
             "is_private": bool(current_user.is_private),
         },
     }
