@@ -72,7 +72,8 @@ _ALLOWED_ORIGINS = [
     "http://127.0.0.1:8081",
     "https://uxanexapps.vercel.app",
     "https://usanex-dashboard.vercel.app",
-    "https://usanex-backendapps.onrender.com",
+    "https://usanex-backendapps.onrender.com"
+    "https://uxanex-apps.usanex4.workers.dev",
 ]
 
 
