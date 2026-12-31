@@ -6,9 +6,42 @@ from ..database import engine
 from .s01_migration_transaction import (
     MIGRATION_ADVISORY_WAIT_SECONDS,
     MIGRATION_LOCK_KEY,
+    get_table_columns,
     logger,
+    migration_transaction,
 )
 from .s02_run_migrations_locked import _run_migrations_locked
+
+
+def _ensure_content_music():
+    """Create/upgrade the post music link table (needs the music_tracks table)."""
+    if get_table_columns("music_tracks") is None:
+        logger.warning("music_tracks table is missing; skipping content_music.")
+        return
+
+    with migration_transaction() as connection:
+        connection.execute(
+            text("""
+            CREATE TABLE IF NOT EXISTS content_music (
+                kind VARCHAR(8) NOT NULL CHECK (kind IN ('post', 'reel', 'moment')),
+                content_id BIGINT NOT NULL,
+                track_id BIGINT NOT NULL REFERENCES music_tracks(id) ON DELETE CASCADE,
+                PRIMARY KEY (kind, content_id)
+            )
+        """)
+        )
+        connection.execute(text("ALTER TABLE content_music ENABLE ROW LEVEL SECURITY"))
+
+    columns = get_table_columns("content_music")
+    if "start_seconds" not in columns:
+        with migration_transaction() as connection:
+            connection.execute(
+                text("""
+                ALTER TABLE content_music
+                ADD COLUMN IF NOT EXISTS start_seconds INTEGER NOT NULL DEFAULT 0
+                CHECK (start_seconds >= 0)
+            """)
+            )
 
 
 # =========================================================
@@ -66,6 +99,7 @@ def run_migrations():
         )
 
         _run_migrations_locked()
+        _ensure_content_music()
 
     except Exception:
         logger.exception("USANEX database migration failed.")

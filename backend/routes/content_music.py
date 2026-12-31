@@ -5,7 +5,7 @@ reads them and links one track to one piece of content.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -13,6 +13,9 @@ from ..database.database import get_db
 from .auth import get_current_user_from_request
 
 router = APIRouter(prefix="/api/content-music", tags=["content-music"])
+
+# Length of the song part a post plays. Must match CLIP_SECONDS in the app.
+CLIP_SECONDS = 45
 
 # kind -> (table, user attribute that the table's user_id column stores)
 OWNERS = {
@@ -26,6 +29,7 @@ FIELDS = "t.id, t.title, t.artist, t.language, t.audio_url, t.cover_url, t.durat
 
 class AttachBody(BaseModel):
     track_id: int
+    start_seconds: int = Field(default=0, ge=0)
 
 
 async def current_user(request: Request, db: Session = Depends(get_db)):
@@ -78,7 +82,7 @@ def attached_music(
         return {"success": True, "items": {}}
     rows = db.execute(
         text(f"""
-            SELECT c.content_id, {FIELDS}
+            SELECT c.content_id, c.start_seconds, {FIELDS}
             FROM content_music c JOIN music_tracks t ON t.id = c.track_id
             WHERE c.kind = :kind AND c.content_id = ANY(:ids) AND t.is_active
         """),
@@ -108,19 +112,27 @@ def attach_music(
     if str(owner) != str(getattr(user, attribute)):
         raise HTTPException(status_code=403, detail="You can only add music to your own content")
 
-    found = db.execute(
-        text("SELECT 1 FROM music_tracks WHERE id = :id AND is_active"), {"id": body.track_id}
+    duration = db.execute(
+        text("SELECT duration_seconds FROM music_tracks WHERE id = :id AND is_active"),
+        {"id": body.track_id},
     ).scalar()
-    if not found:
+    if duration is None:
         raise HTTPException(status_code=404, detail="Song not found")
 
     db.execute(
         text("""
-            INSERT INTO content_music (kind, content_id, track_id)
-            VALUES (:kind, :content_id, :track_id)
-            ON CONFLICT (kind, content_id) DO UPDATE SET track_id = EXCLUDED.track_id
+            INSERT INTO content_music (kind, content_id, track_id, start_seconds)
+            VALUES (:kind, :content_id, :track_id, :start_seconds)
+            ON CONFLICT (kind, content_id) DO UPDATE
+            SET track_id = EXCLUDED.track_id, start_seconds = EXCLUDED.start_seconds
         """),
-        {"kind": kind, "content_id": content_id, "track_id": body.track_id},
+        {
+            "kind": kind,
+            "content_id": content_id,
+            "track_id": body.track_id,
+            # Keep the whole clip inside the song.
+            "start_seconds": min(body.start_seconds, max(0, duration - CLIP_SECONDS)),
+        },
     )
     db.execute(
         text("""
