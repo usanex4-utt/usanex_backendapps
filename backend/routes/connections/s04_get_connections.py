@@ -9,6 +9,7 @@ from ...database.models import (
     ChatMessage,
     User,
     UserConnection,
+    UserConnectionArchive,
     UserConnectionCategory,
 )
 from backend.ai_spirit.models import (
