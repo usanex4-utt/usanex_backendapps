@@ -316,3 +316,22 @@ class UserFollow(Base):
             "created_at",
         ),
     )
+
+
+# =========================================================
+# PER-USER CONNECTION ARCHIVE
+# =========================================================
+
+class UserConnectionArchive(Base):
+    __tablename__ = "user_connection_archives"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, index=True, nullable=False)
+    connected_user_id = Column(Integer, index=True, nullable=False)
+    archived_at = Column(DateTime, nullable=False, default=utcnow)
+
+    __table_args__ = (
+        CheckConstraint("user_id <> connected_user_id", name="ck_archive_different_users"),
+        UniqueConstraint("user_id", "connected_user_id", name="uq_user_connection_archive"),
+        Index("ix_connection_archive_user", "user_id", "archived_at"),
+    )
