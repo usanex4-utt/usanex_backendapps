@@ -57,6 +57,8 @@ from .s03_reject_compatibility import (
     set_personal_category,
 )
 from .s04_get_connections import (
+    archive_connection,
+    unarchive_connection,
     cancel_connection_request,
     get_connection_request_status,
     get_connections,
@@ -74,6 +76,8 @@ __all__ = [
     "VALID_PERSONAL_CATEGORIES",
     "accept_compatibility",
     "accept_connection_request",
+    "archive_connection",
+    "unarchive_connection",
     "cancel_connection_request",
     "follow_request_compatibility",
     "follow_user",
