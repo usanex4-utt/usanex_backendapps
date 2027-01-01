@@ -161,7 +161,7 @@ async def get_connections(
                     "username": user.username,
                     "name": user.name,
                     "profile_photo": user.profile_photo,
-                    "category": category,
+                    "category": category,\n                    "is_archived": other_id in archived_ids,
                     "connection_category": category,
                     "connection_type": category,
                     "connection_status": "connected",
@@ -289,3 +289,52 @@ async def get_connection_request_status(
         "success": True,
         "status": "none",
     }
+
+
+# ============================================================
+# ARCHIVE / UNARCHIVE CONNECTION (PER VIEWER)
+# ============================================================
+
+@router.post("/archive/{connected_user_id}")
+async def archive_connection(
+    connected_user_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    current_user = await get_authenticated_user(request, db)
+    connected_user = db.query(User).filter(User.user_id == connected_user_id.strip()).first()
+    if connected_user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    if connected_user.id == current_user.id:
+        raise HTTPException(status_code=400, detail="You cannot archive yourself")
+    if get_pair_connection(db, current_user.id, connected_user.id) is None:
+        raise HTTPException(status_code=403, detail="You can archive only a connected user")
+
+    existing = db.query(UserConnectionArchive).filter(
+        UserConnectionArchive.user_id == current_user.id,
+        UserConnectionArchive.connected_user_id == connected_user.id,
+    ).first()
+    if existing is None:
+        db.add(UserConnectionArchive(user_id=current_user.id, connected_user_id=connected_user.id))
+        db.commit()
+    return {"success": True, "is_archived": True, "connected_user_id": connected_user.user_id}
+
+
+@router.delete("/archive/{connected_user_id}")
+async def unarchive_connection(
+    connected_user_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    current_user = await get_authenticated_user(request, db)
+    connected_user = db.query(User).filter(User.user_id == connected_user_id.strip()).first()
+    if connected_user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    existing = db.query(UserConnectionArchive).filter(
+        UserConnectionArchive.user_id == current_user.id,
+        UserConnectionArchive.connected_user_id == connected_user.id,
+    ).first()
+    if existing is not None:
+        db.delete(existing)
+        db.commit()
+    return {"success": True, "is_archived": False, "connected_user_id": connected_user.user_id}
