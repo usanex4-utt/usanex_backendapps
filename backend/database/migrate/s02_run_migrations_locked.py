@@ -25,6 +25,27 @@ def _run_migrations_locked():
     """
 
     # -----------------------------------------------------
+    # 0. Ensure personal connection tables exist
+    # -----------------------------------------------------
+
+    # The column-upgrade loop below intentionally skips tables that do not
+    # exist. Create these feature tables first so category/archive writes
+    # and the Home connections read query have their backing tables.
+    models.Base.metadata.create_all(
+        bind=engine,
+        tables=[
+            models.UserConnectionCategory.__table__,
+            models.UserConnectionArchive.__table__,
+        ],
+        checkfirst=True,
+    )
+
+    print(
+        "[Usanex Migration] Connection category/archive tables checked.",
+        flush=True,
+    )
+
+    # -----------------------------------------------------
     # 1. Enable pgvector
     # -----------------------------------------------------
 
