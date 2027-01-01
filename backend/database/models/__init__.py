@@ -4,6 +4,7 @@ from .s02_connection_verification import (
     ConnectionNotification,
     ConnectionVerification,
     UserConnection,
+    UserConnectionArchive,
     UserConnectionCategory,
     UserFollow,
 )
@@ -71,6 +72,7 @@ __all__ = [
     "ReelShare",
     "User",
     "UserConnection",
+    "UserConnectionArchive",
     "UserConnectionCategory",
     "UserDeviceToken",
     "UserFollow",
