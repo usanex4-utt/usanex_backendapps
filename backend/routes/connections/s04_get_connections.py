@@ -108,6 +108,16 @@ async def get_connections(
         )
         category_map = {item.connected_user_id: item.category for item in category_rows}
 
+        archived_ids = {
+            row.connected_user_id
+            for row in db.query(UserConnectionArchive.connected_user_id)
+            .filter(
+                UserConnectionArchive.user_id == current_user.id,
+                UserConnectionArchive.connected_user_id.in_(other_ids),
+            )
+            .all()
+        }
+
         other_user_id = case(
             (ChatMessage.sender_id == current_user.id, ChatMessage.receiver_id),
             else_=ChatMessage.sender_id,
