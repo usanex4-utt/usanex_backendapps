@@ -322,6 +322,35 @@ async def delete_post(post_id: int, request: Request, db: Session = Depends(get_
     return {"success": True, "deleted": True}
 
 
+@router.get("/me/liked")
+async def get_liked_posts(
+    request: Request,
+    limit: int = 50,
+    offset: int = 0,
+    db: Session = Depends(get_db),
+):
+    user = _require_user(await get_current_user_from_request(request=request, db=db))
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
+    rows = (
+        db.query(Post)
+        .join(PostLike, PostLike.post_id == Post.id)
+        .filter(
+            PostLike.user_id == user.id,
+            ((Post.user_id == user.id) | (Post.visibility == "public")),
+        )
+        .order_by(PostLike.created_at.desc(), PostLike.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return {
+        "success": True,
+        "posts": _serialize_many(rows, db, user.id),
+        "count": len(rows),
+    }
+
+
 @router.get("/me/saved")
 async def get_saved_posts(
     request: Request,
