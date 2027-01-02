@@ -12,6 +12,7 @@ from ...database.models import (
     Reel,
     ReelSave,
     ReelRepost,
+    ReelLike,
 )
 from ...services.access_control import (
     can_view_profile_content,
@@ -153,6 +154,30 @@ def get_saved_reels(
 # =========================================================
 # THUMBNAIL BACKFILL
 # =========================================================
+
+
+@router.get("/me/liked")
+def get_liked_reels(
+    limit: int = Query(50, ge=1, le=MAX_REEL_LIST_LIMIT),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    rows = (
+        db.query(Reel)
+        .join(ReelLike, ReelLike.reel_id == Reel.id)
+        .filter(
+            ReelLike.user_id == current_user.id,
+            Reel.status == "published",
+            Reel.visibility.notin_(["deleting", "deleted"]),
+        )
+        .order_by(ReelLike.created_at.desc(), ReelLike.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    reels = enrich_reels_for_viewer(db, rows, current_user.id)
+    return {"success": True, "reels": reels, "count": len(reels)}
 
 
 @router.post("/me/thumbnails/backfill")
