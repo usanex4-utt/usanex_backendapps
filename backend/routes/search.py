@@ -356,3 +356,131 @@ async def search_people(
             "count": len(result_users),
         },
     }
+
+
+# =========================================================
+# DISCOVER PEOPLE
+# =========================================================
+
+@router.get("/discover")
+async def discover_people(
+    request: Request,
+    limit: int = Query(default=20, ge=1, le=40),
+    db: Session = Depends(get_db),
+):
+    """Return privacy-safe people suggestions grouped by discovery signal."""
+    current_user = await get_current_user_from_request(request=request, db=db)
+    if current_user is None:
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    from ..database.models import UserFollow
+
+    # Existing relationships are excluded from discovery suggestions.
+    following_rows = db.query(UserFollow).filter(
+        UserFollow.follower_id == current_user.id
+    ).all()
+    following_ids = {row.following_id for row in following_rows}
+
+    connection_rows = db.query(UserConnection).filter(
+        UserConnection.status == "connected",
+        or_(
+            UserConnection.user_one_id == current_user.id,
+            UserConnection.user_two_id == current_user.id,
+        ),
+    ).all()
+    connected_ids = {
+        row.user_two_id if row.user_one_id == current_user.id else row.user_one_id
+        for row in connection_rows
+    }
+
+    pending_rows = db.query(ConnectionRequest).filter(
+        or_(
+            ConnectionRequest.sender_id == current_user.id,
+            ConnectionRequest.receiver_id == current_user.id,
+        ),
+        ConnectionRequest.status == "pending",
+    ).all()
+    pending_ids = set()
+    for row in pending_rows:
+        pending_ids.add(row.receiver_id if row.sender_id == current_user.id else row.sender_id)
+
+    excluded_ids = following_ids | connected_ids | pending_ids | {current_user.id}
+    candidates = (
+        db.query(User)
+        .filter(User.is_active == True, User.is_private == False, User.id != current_user.id)
+        .order_by(User.created_at.desc())
+        .limit(300)
+        .all()
+    )
+    candidates = [person for person in candidates if person.id not in excluded_ids]
+
+    # Mutual connections: count how many of the viewer's connections connect to a candidate.
+    mutual_counts = {}
+    if connected_ids:
+        mutual_rows = db.query(UserConnection).filter(
+            UserConnection.status == "connected",
+            or_(
+                UserConnection.user_one_id.in_(connected_ids),
+                UserConnection.user_two_id.in_(connected_ids),
+            ),
+        ).all()
+        for row in mutual_rows:
+            if row.user_one_id in connected_ids and row.user_two_id not in connected_ids and row.user_two_id != current_user.id:
+                mutual_counts[row.user_two_id] = mutual_counts.get(row.user_two_id, 0) + 1
+            if row.user_two_id in connected_ids and row.user_one_id not in connected_ids and row.user_one_id != current_user.id:
+                mutual_counts[row.user_one_id] = mutual_counts.get(row.user_one_id, 0) + 1
+
+    # Follower counts are used only to rank public creator suggestions.
+    follower_counts = {}
+    follower_rows = db.query(UserFollow).all()
+    for row in follower_rows:
+        follower_counts[row.following_id] = follower_counts.get(row.following_id, 0) + 1
+
+    def serialize(person, reason):
+        return {
+            "id": person.id,
+            "user_id": person.user_id,
+            "username": person.username,
+            "name": person.name,
+            "profile_photo": person.profile_photo,
+            "bio": person.bio,
+            "is_following": person.id in following_ids,
+            "is_connected": person.id in connected_ids,
+            "request_sent": person.id in pending_ids,
+            "mutual_connections": mutual_counts.get(person.id, 0),
+            "reason": reason,
+        }
+
+    similar = [
+        person for person in candidates
+        if (person.district and current_user.district and person.district.casefold() == current_user.district.casefold())
+        or (person.state and current_user.state and person.state.casefold() == current_user.state.casefold())
+    ]
+    similar.sort(key=lambda person: (
+        int(bool(person.district and current_user.district and person.district.casefold() == current_user.district.casefold())),
+        mutual_counts.get(person.id, 0),
+    ), reverse=True)
+
+    mutual = [person for person in candidates if mutual_counts.get(person.id, 0) > 0]
+    mutual.sort(key=lambda person: mutual_counts.get(person.id, 0), reverse=True)
+
+    creators = sorted(
+        candidates,
+        key=lambda person: follower_counts.get(person.id, 0),
+        reverse=True,
+    )
+
+    # People you may know are friends-of-friends first, then recent public users.
+    known = sorted(
+        candidates,
+        key=lambda person: (mutual_counts.get(person.id, 0), person.created_at),
+        reverse=True,
+    )
+
+    return {
+        "success": True,
+        "similar_users": [serialize(person, "Similar to your profile") for person in similar[:limit]],
+        "mutual_connections": [serialize(person, "Mutual connections") for person in mutual[:limit]],
+        "people_you_may_know": [serialize(person, "People you may know") for person in known[:limit]],
+        "suggested_creators": [serialize(person, "Suggested creator") for person in creators[:limit]],
+    }
