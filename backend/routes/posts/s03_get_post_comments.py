@@ -20,6 +20,7 @@ from .s01_post_create_body import (
     RecommendationFeedbackBody,
     _require_user,
     router,
+    _serialize_many,
 )
 
 
@@ -319,3 +320,33 @@ async def delete_post(post_id: int, request: Request, db: Session = Depends(get_
     db.delete(post)
     db.commit()
     return {"success": True, "deleted": True}
+
+
+@router.get("/me/saved")
+async def get_saved_posts(
+    request: Request,
+    limit: int = 50,
+    offset: int = 0,
+    db: Session = Depends(get_db),
+):
+    user = _require_user(await get_current_user_from_request(request=request, db=db))
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
+    rows = (
+        db.query(Post)
+        .join(PostInteraction, PostInteraction.post_id == Post.id)
+        .filter(
+            PostInteraction.user_id == user.id,
+            PostInteraction.action == "save",
+            ((Post.user_id == user.id) | (Post.visibility == "public")),
+        )
+        .order_by(PostInteraction.created_at.desc(), PostInteraction.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return {
+        "success": True,
+        "posts": _serialize_many(rows, db, user.id),
+        "count": len(rows),
+    }
